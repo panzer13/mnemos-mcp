@@ -10,13 +10,15 @@ from __future__ import annotations
 import os
 import json
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .attribution import origin_suffix
 from .core.engram import Engram
 from .cue import local_day
-from .store.sqlite_store import EngramStore
+from .store.sqlite_store import EngramStore, OPENING_PATIENCE_SECONDS, SCHEMA_VERSION
 
 PERSON_OWNER = "person:local"  # Agent ids are slugs; a colon cannot occur in one.
 PREFIX = "shared_"
@@ -25,12 +27,38 @@ PASS_HOURS = 4
 RECALL_WAIT_MS = 1000
 
 
+def _named(name: str) -> str:
+    # Asked of the host inside one (Hermes), which answers for the profile that
+    # is speaking: read from the gateway's own environment, a profile that had
+    # turned sharing off still shared, into the file another profile had named.
+    from .simple_scope import named_in_the_environment
+
+    return named_in_the_environment(name)
+
+
+def _off(value: str) -> bool:
+    return value.strip().lower() == "off"
+
+
+def _turned_off_where_the_host_started() -> bool:
+    # The one setting read from the environment a host (Hermes) was started in,
+    # when the host gives none for the profile: it can only withhold. A gateway
+    # answers from the profile's own .env, so sharing someone turned off in the
+    # shell or service that starts Hermes was on again after 0.6.6.
+    from .llm import host_secrets_active
+
+    return host_secrets_active() and _off(os.environ.get("MNEMOS_SHARED_MEMORY", ""))
+
+
 def enabled() -> bool:
-    return os.environ.get("MNEMOS_SHARED_MEMORY", "").strip().lower() != "off"
+    said = _named("MNEMOS_SHARED_MEMORY")
+    if said.strip():
+        return not _off(said)
+    return not _turned_off_where_the_host_started()
 
 
 def path() -> Path:
-    target = Path(os.environ.get("MNEMOS_SHARED_MEMORY_DB") or Path.home() / ".mnemos/shared-memory.db").expanduser()
+    target = Path(_named("MNEMOS_SHARED_MEMORY_DB") or Path.home() / ".mnemos/shared-memory.db").expanduser()
     # Even an override must never route this feature into the legacy pool.
     if target.resolve() == (Path.home() / ".mnemos/shared.db").resolve():
         raise ValueError("Shared memory cannot use the legacy shared.db.")
@@ -38,7 +66,7 @@ def path() -> Path:
 
 
 class _Graph(EngramStore):
-    """Existing graph, without migrations or a create-on-open side effect."""
+    """Writable existing graph, upgraded without creating a missing file."""
 
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -50,6 +78,21 @@ class _Graph(EngramStore):
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=0")
         self._conn.execute("PRAGMA foreign_keys=ON")
+        try:
+            try:
+                version = int(self.get_meta("schema_version") or 0)
+            except (TypeError, ValueError):
+                version = 0
+            if version < SCHEMA_VERSION:
+                # Recall also writes reinforcement. Upgrade on this existing
+                # connection, with the ordinary recovery backup and migrations.
+                self._opening_deadline = time.monotonic() + OPENING_PATIENCE_SECONDS
+                self._init_db()
+                self._record_code_version()
+        except BaseException:
+            self._conn.close()
+            self._conn = None
+            raise
 
     def engram_visible_in_scope(self, engram_id, **_scope):
         return self.engram_state_in_scope(engram_id) is not None
@@ -170,7 +213,10 @@ def _recall_locked(store, index, query, agent_id, session):
         memory = result.engram
         author = "the person" if memory.author_kind == "person" else memory.owner_agent_id
         signature = author + (f" | {memory.author_model}" if memory.author_model else "")
-        rows.append(f"- [shared] {memory.id} | {signature} | {local_day(memory.created_at)}\n{memory.content}")
+        rows.append(
+            f"- [shared] {memory.id} | {signature} | {local_day(memory.created_at)}"
+            f"{origin_suffix({'origin': memory.origin})}\n{memory.content}"
+        )
     return "\n".join(rows)
 
 

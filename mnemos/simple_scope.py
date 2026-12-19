@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 from .config.loader import load_config
 
@@ -39,6 +41,74 @@ class MnemosScope:
     db_path: str
 
 
+def named_in_the_environment(name: str) -> str:
+    """A setting of Mnemos's as the environment has it, or "".
+
+    Inside a host that hands the settings out (Hermes) it is asked of the host,
+    which answers for the profile that is speaking. One gateway can serve
+    several profiles, and its own environment is the one it was started for: a
+    MNEMOS_DB_PATH read there was the memory of every profile that named none."""
+    from .llm import _find_env_key, host_secrets_active
+
+    if host_secrets_active():
+        return _find_env_key(name)[0]
+    return os.environ.get(name, "")
+
+
+# Whether this process has said its config couldn't be read (``resolve_scope``).
+_SAID_CONFIG_PROBLEM = False
+
+
+def config_path() -> Path:
+    """Mnemos's config file, where ``load_config`` reads it."""
+    return Path.home() / ".mnemos" / "config.json"
+
+
+def config_problem() -> str:
+    """Why Mnemos's config can't be read, as the error says it, or ``""``
+    when it can (or there is none). ``mnemos doctor`` prints it."""
+    try:
+        load_config()
+    except Exception as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return ""
+
+
+def _config_or_defaults() -> dict:
+    """The config, or ``{}`` when it can't be read. Falling back keeps every
+    command working, but a config that is never applied must not be silent:
+    the agent id, store and settings in it are all ignored. So it's said once
+    per process, on stderr, and `mnemos doctor` reports it."""
+    global _SAID_CONFIG_PROBLEM
+    try:
+        return load_config()
+    except Exception as exc:
+        if not _SAID_CONFIG_PROBLEM:
+            _SAID_CONFIG_PROBLEM = True
+            try:
+                print(
+                    f"[mnemos] {config_path()} can't be read ({type(exc).__name__}: {exc}); "
+                    "using the defaults, so nothing in it applies. mnemos doctor shows it.",
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
+        return {}
+
+
+def agent_id_source(agent_id: str | None = None) -> str:
+    """Where the agent id ``resolve_scope`` picks comes from: "given" (an
+    argument or flag), "environment" (MNEMOS_AGENT_ID), "config", or
+    "default" when none of them set one."""
+    if agent_id:
+        return "given"
+    if named_in_the_environment("MNEMOS_AGENT_ID"):
+        return "environment"
+    if str(_config_or_defaults().get("agent_id", "")):
+        return "config"
+    return "default"
+
+
 def resolve_scope(
     *,
     db_path: str | None = None,
@@ -48,21 +118,18 @@ def resolve_scope(
 ) -> MnemosScope:
     """Resolve Mnemos identity from explicit args, env, config, then defaults."""
 
-    try:
-        config = load_config()
-    except Exception:
-        config = {}
+    config = _config_or_defaults()
 
     resolved_agent = _slugify(
         agent_id
-        or os.environ.get("MNEMOS_AGENT_ID", "")
+        or named_in_the_environment("MNEMOS_AGENT_ID")
         or str(config.get("agent_id", ""))
         or "mnemos-agent",
         "mnemos-agent",
     )
     resolved_person = _slugify(
         person_id
-        or os.environ.get("MNEMOS_PERSON_ID", "")
+        or named_in_the_environment("MNEMOS_PERSON_ID")
         or str(config.get("person_id", ""))
         or str(config.get("user_name", ""))
         or "user",
@@ -70,13 +137,13 @@ def resolve_scope(
     )
     resolved_project = _slugify(
         project_scope
-        or os.environ.get("MNEMOS_PROJECT_SCOPE", "")
+        or named_in_the_environment("MNEMOS_PROJECT_SCOPE")
         or str(config.get("project_scope", ""))
         or DEFAULT_PROJECT_SCOPE,
         DEFAULT_PROJECT_SCOPE,
     )
 
-    explicit_db = db_path or os.environ.get("MNEMOS_DB_PATH")
+    explicit_db = db_path or named_in_the_environment("MNEMOS_DB_PATH")
     if explicit_db:
         resolved_db = explicit_db
     else:

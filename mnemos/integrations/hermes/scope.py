@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -14,6 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from ...file_security import atomic_write_text
+from ...simple_scope import named_in_the_environment
+
+logger = logging.getLogger(__name__)
 
 
 def conversation_id(*, gateway_session_key: str = "", session_id: str = "") -> str:
@@ -107,6 +112,33 @@ def profile_store(hermes_home: str | Path) -> str:
     return str(Path.home() / ".mnemos" / f"{profile_agent_id(hermes_home)}.db")
 
 
+def hermes_home_for_store(db_path: str | Path) -> Path | None:
+    """The Hermes home whose agent keeps its memory in ``db_path``, or None
+    when none does. A home's agent is the one whose ``mnemos.json`` names the
+    store (``connect hermes`` and the install inside Hermes both write it
+    there), or, when it names none, the one whose own folder keeps it
+    (``<home>/mnemos/mnemos.db``, where such a home's memory is). Every home
+    this machine shows is looked at (``known_hermes_homes``); nothing is
+    written, and a home whose settings can't be read counts as naming none."""
+
+    from .installer import known_hermes_homes
+
+    try:
+        wanted = Path(db_path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    for home in known_hermes_homes():
+        try:
+            named = HermesMnemosConfig.load(home).db_path or ""
+            named = named.replace("$HERMES_HOME", str(home)).replace("${HERMES_HOME}", str(home))
+            kept = Path(named).expanduser() if named else home / "mnemos" / "mnemos.db"
+            if kept.resolve() == wanted:
+                return home
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
 def config_copied_from_elsewhere(hermes_home: str | Path) -> bool:
     """Whether this home's ``mnemos.json`` was written for another home that is still
     there, so it, and the server in its config, came with a copied profile. A home
@@ -148,6 +180,41 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
+# The words page_shows_other_agents is read in. Unlike the other settings it fails
+# closed: what isn't one of these is off, since on it shows the person other agents.
+_PAGE_ON = {"true", "yes", "on"}
+_PAGE_OFF = {"false", "no", "off"}
+_told_page_setting: set[str] = set()
+
+
+def _page_shows_other_agents(raw: dict[str, Any], home: Path) -> bool:
+    """``page_shows_other_agents`` as ``mnemos.json`` has it: on only when the
+    key is absent or says yes (true, 1, or the word true, yes or on). Anything
+    else is off; a value that is neither a yes nor a no is said in Hermes's log,
+    once per home, without the value."""
+    if "page_shows_other_agents" not in raw:
+        return True
+    value = raw["page_shows_other_agents"]
+    if isinstance(value, bool):
+        return value
+    if type(value) is int and value in (0, 1):
+        return value == 1
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in _PAGE_ON | _PAGE_OFF:
+            return word in _PAGE_ON
+    told = str(home.expanduser().resolve())
+    with _told_lock:
+        first = told not in _told_page_setting
+        _told_page_setting.add(told)
+    if first:
+        logger.warning(
+            "Mnemos's page_shows_other_agents in %s isn't a yes or a no, so the page shows only "
+            "this agent meanwhile.", _config_path(home),
+        )
+    return False
+
+
 def _as_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
     try:
         return max(minimum, min(maximum, int(value)))
@@ -155,8 +222,50 @@ def _as_int(value: Any, default: int, *, minimum: int, maximum: int) -> int:
         return default
 
 
+class SettingsUnreadable(ValueError):
+    """A home's ``mnemos.json`` that is there, isn't blank, and doesn't read as
+    an object of settings."""
+
+
 def _config_path(hermes_home: Path) -> Path:
     return hermes_home / "mnemos.json"
+
+
+def read_settings(hermes_home: str | Path) -> dict[str, Any]:
+    """A home's own ``mnemos.json``, as an object of settings: {} when there is
+    none or it is blank. One that is there and can't be read, or doesn't read
+    as an object, raises ``SettingsUnreadable``, naming the file and what is
+    wrong: the plugin doesn't start for that home and the file isn't written
+    over. Until 0.6.7 it counted as no settings, and the next session settled a
+    new, empty memory and wrote it over the person's edit."""
+
+    path = _config_path(Path(hermes_home).expanduser())
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError) as exc:
+        reason = getattr(exc, "strerror", None) or str(exc)
+        raise SettingsUnreadable(_unreadable(path, f"it can't be read ({reason})")) from exc
+    if not text.strip():
+        return {}
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SettingsUnreadable(_unreadable(
+            path, f"it isn't valid JSON ({exc.msg}, line {exc.lineno}, column {exc.colno})",
+        )) from exc
+    if not isinstance(raw, dict):
+        kind = {list: "a list", str: "a string", type(None): "null"}.get(type(raw), "a number")
+        raise SettingsUnreadable(_unreadable(path, f"it holds {kind}, not settings between {{ and }}"))
+    return raw
+
+
+def _unreadable(path: Path, what: str) -> str:
+    return (
+        f"Mnemos isn't starting for this Hermes home: its settings in {path} can't be used, as {what}. "
+        "Mend the file and start Hermes again. Mnemos hasn't changed it, or started another memory."
+    )
 
 
 def _load_json_config(hermes_home: Path) -> dict[str, Any]:
@@ -198,7 +307,13 @@ class HermesMnemosConfig:
     ``max_context_chars`` bounds what recall adds to each message.
     ``max_wake_chars`` bounds the memory a session wakes with; 0 leaves that to
     the wake's own budget, the one every agent's wake has (``PACKET_MAX_CHARS``,
-    and the handoff shown whole takes no room from it)."""
+    and the handoff shown whole takes no room from it).
+
+    ``page_shows_other_agents``: in Hermes's classic terminal the page also
+    lets the person read the other agents kept beside this one. Hermes gives
+    that platform to a third-party integration too (``hermes chat --source
+    tool``), and doesn't say so to the provider; false keeps the page this
+    agent's alone everywhere."""
 
     db_path: str | None = None
     agent_id: str | None = None
@@ -211,6 +326,7 @@ class HermesMnemosConfig:
     max_context_chars: int = 2200
     max_wake_chars: int = 0
     maintenance_interval: int = 24
+    page_shows_other_agents: bool = True
 
     @classmethod
     def load(cls, hermes_home: str | Path | None = None) -> "HermesMnemosConfig":
@@ -230,6 +346,7 @@ class HermesMnemosConfig:
             max_context_chars=_as_int(raw.get("max_context_chars"), 2200, minimum=800, maximum=12000),
             max_wake_chars=_as_int(raw.get("max_wake_chars"), 0, minimum=0, maximum=100000),
             maintenance_interval=_as_int(raw.get("maintenance_interval"), 24, minimum=0, maximum=500),
+            page_shows_other_agents=_page_shows_other_agents(raw, home),
         )
 
     def to_json_dict(self) -> dict[str, Any]:
@@ -245,6 +362,7 @@ class HermesMnemosConfig:
             "max_context_chars": self.max_context_chars,
             "max_wake_chars": self.max_wake_chars,
             "maintenance_interval": self.maintenance_interval,
+            "page_shows_other_agents": self.page_shows_other_agents,
         }
 
 
@@ -263,6 +381,62 @@ class HermesScope:
     conversation: str = ""
 
 
+def memory_file(
+    home: Path,
+    config: HermesMnemosConfig,
+    named: Callable[[str], str] = named_in_the_environment,
+) -> str:
+    """The memory file a Hermes home opens: the one its ``mnemos.json`` names,
+    or else the one ``MNEMOS_DB_PATH`` names as Hermes answers for that home
+    (``named``: for the profile that is speaking, by default), or else one in
+    the home's own folder. The one answer: the provider opens its memory by it,
+    and a backup asks it for every profile (``backup_paths``)."""
+
+    db_path = config.db_path or named("MNEMOS_DB_PATH") or str(home / "mnemos" / "mnemos.db")
+    db_path = db_path.replace("$HERMES_HOME", str(home)).replace("${HERMES_HOME}", str(home))
+    if db_path.startswith("~"):
+        db_path = str(Path(db_path).expanduser())
+    return _here_if_restored(home, db_path)
+
+
+# The homes told that their memory was found in this user's own ~/.mnemos, in
+# this process: (home, the path named).
+_told_of_a_memory_found_here: set[tuple[str, str]] = set()
+_told_lock = threading.Lock()
+
+
+def _here_if_restored(home: Path, db_path: str) -> str:
+    """The memory a home names, or, when that file isn't there, the folder it
+    names is a ``.mnemos`` in another home folder beside this user's own
+    (``/Users/old/.mnemos/x.db`` seen from ``/Users/new``), and this user's
+    ``~/.mnemos/`` holds a file of the same name, that one: a backup restored
+    under another home folder (a new Mac, another username) puts the memory
+    there, and the settings it restores name it under the old one. The path the
+    settings name is left as it is; the log says so once. Anything else, a drive
+    that isn't plugged in among them, is the path as named."""
+
+    named = Path(db_path)
+    if not named.is_absolute() or named.parent.name != ".mnemos" or named.exists():
+        return db_path
+    old_home, own_home = named.parent.parent, Path.home()
+    if old_home.parent != own_home.parent or old_home == own_home:
+        return db_path
+    here = own_home / ".mnemos" / named.name
+    if not here.is_file():
+        return db_path
+    told = (str(home), db_path)
+    with _told_lock:
+        first = told not in _told_of_a_memory_found_here
+        _told_of_a_memory_found_here.add(told)
+    if first:
+        logger.warning(
+            "Mnemos's settings in %s name %s, which isn't there; the memory of the same name in this "
+            "user's ~/.mnemos is opened instead: %s. The path the settings name is left as it is.",
+            _config_path(home), db_path, here,
+        )
+    return str(here)
+
+
 def derive_hermes_scope(
     *,
     session_id: str = "",
@@ -278,14 +452,14 @@ def derive_hermes_scope(
 
     agent_raw = (
         cfg.agent_id
-        or os.environ.get("MNEMOS_AGENT_ID")
+        or named_in_the_environment("MNEMOS_AGENT_ID")
         or context.get("agent_identity")
         or context.get("profile")
         or "hermes"
     )
     person_raw = (
         cfg.person_id
-        or os.environ.get("MNEMOS_PERSON_ID")
+        or named_in_the_environment("MNEMOS_PERSON_ID")
         or context.get("user_name")
         or context.get("user_id")
         or context.get("chat_id")
@@ -293,15 +467,13 @@ def derive_hermes_scope(
     )
     project_raw = (
         cfg.project_scope
-        or os.environ.get("MNEMOS_PROJECT_SCOPE")
+        or named_in_the_environment("MNEMOS_PROJECT_SCOPE")
         or context.get("project_scope")
         or context.get("chat_name")
         or _cwd_project_scope()
     )
 
-    explicit_db = cfg.db_path or os.environ.get("MNEMOS_DB_PATH")
-    db_path = explicit_db or str(home / "mnemos" / "mnemos.db")
-    db_path = db_path.replace("$HERMES_HOME", str(home)).replace("${HERMES_HOME}", str(home))
+    db_path = memory_file(home, cfg)
     session = str(session_id or context.get("session_id") or "")
 
     return HermesScope(
@@ -329,7 +501,7 @@ def save_hermes_mnemos_config(
     home = Path(hermes_home).expanduser()
     home.mkdir(parents=True, exist_ok=True)
     path = _config_path(home)
-    existing = _load_json_config(home)
+    existing = read_settings(home)  # one that can't be read is never written over
     merged = {**existing, **{k: v for k, v in updates.items() if v not in (None, "")}}
     if merged == existing and path.exists():
         return path

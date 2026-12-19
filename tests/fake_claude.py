@@ -22,6 +22,11 @@ Path(os.environ['FAKE_CLAUDE_LOG']).write_text(json.dumps({
     'argv': argv, 'stdin': prompt,
     'env_hour': os.environ.get('MNEMOS_HOUR_ID'),
     'env_config': os.environ.get('CLAUDE_CONFIG_DIR'),
+    'env_agent_model': os.environ.get('MNEMOS_AGENT_MODEL'),
+    # The endpoint the hour reaches its model through (mnemos/life.py,
+    # ENDPOINT_ENV), as this process was given it.
+    'env_endpoint': {name: value for name, value in os.environ.items()
+                     if name.startswith('ANTHROPIC_') or name == 'API_TIMEOUT_MS'},
     # Where it started, and the Claude Code settings it would have found
     # there as the project's (--setting-sources project).
     'cwd': os.getcwd(),
@@ -34,6 +39,8 @@ mcp = json.loads(Path(argv[argv.index('--mcp-config') + 1]).read_text())
 args = mcp['mcpServers']['mnemos']['args']
 path = args[args.index('--db-path') + 1]
 model = argv[argv.index('--model') + 1] if '--model' in argv else 'claude-opus-5-5'
+# The name the harness reports the model by: a gateway's can be its own.
+reported = os.environ.get('FAKE_CLAUDE_REPORTS') or model
 usage = {'input_tokens': 10, 'cache_creation_input_tokens': 100,
          'output_tokens': 5, 'cache_read_input_tokens': 50}
 
@@ -54,7 +61,7 @@ def entry():
         store.close()
 
 
-def assistant(seen=model, used=usage):
+def assistant(seen=reported, used=usage):
     emit({'type': 'assistant', 'message': {'id': 'm1', 'model': seen, 'usage': used}})
 
 
@@ -66,7 +73,7 @@ if scenario == 'wrong_model_init':
     emit({'type': 'system', 'subtype': 'init', 'model': 'claude-sonnet-5-5'})
     time.sleep(30)
 else:
-    emit({'type': 'system', 'subtype': 'init', 'model': model})
+    emit({'type': 'system', 'subtype': 'init', 'model': reported})
     if scenario == 'ok':
         entry()
         assistant()
@@ -112,6 +119,25 @@ else:
         finally:
             store.close()
         assistant()
+        emit({'type': 'result', 'is_error': False, 'session_id': 'fake-session', 'usage': usage})
+    elif scenario == 'web':
+        # An hour that searched twice and read three pages; one message comes
+        # twice in the stream, as a message's blocks can.
+        def calls(message_id, *blocks):
+            emit({'type': 'assistant', 'message': {
+                'id': message_id, 'model': model, 'usage': usage, 'content': list(blocks)}})
+
+        def use(call, name, **given):
+            return {'type': 'tool_use', 'id': call, 'name': name, 'input': given}
+
+        calls('w1', {'type': 'text', 'text': 'Looking.'}, use('t1', 'WebSearch', query='tide tables Lisbon'))
+        calls('w2', use('t2', 'WebFetch', url='https://example.org/tides', prompt='When is high tide?'))
+        calls('w2', use('t2', 'WebFetch', url='https://example.org/tides', prompt='When is high tide?'))
+        calls('w3', use('t3', 'Read', file_path='notes.md'),
+              use('t4', 'WebSearch', query='moon phase November 2026'))
+        calls('w4', use('t5', 'WebFetch', url='https://example.org/moon'),
+              use('t6', 'WebFetch', url='https://example.net/' + 'x' * 400))
+        entry()
         emit({'type': 'result', 'is_error': False, 'session_id': 'fake-session', 'usage': usage})
     elif scenario == 'garbage':
         emit({'type': 'assistant', 'message': {}})

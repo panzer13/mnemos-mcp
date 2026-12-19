@@ -4,7 +4,7 @@
 
 import { Room, parseRoute } from '../shared/room.js';
 import { makePane } from './pane.js';
-import { esc, at, ago, clock, dayName, plural, question, firstLine, temperature, tempWord, KIND, ASK, ASK_ORDER, person, sameModel, modelName, AGENT, withAgent,
+import { esc, at, ago, clock, dayName, plural, question, firstLine, temperature, tempWord, KIND, ASK, ASK_ORDER, person, modelName, AGENT, withAgent,
   visit, sinceThen, waiting } from '../shared/words.js';
 import { tell, telling } from '../shared/tell.js';
 
@@ -33,14 +33,14 @@ function head() {
   dot.classList.toggle('cold', !h || k < 0.1);
   dot.style.setProperty('--k', String(h ? Math.max(0, Math.min(1, k)) : 0));
   if (!h) {
-    $('state').innerHTML = `${plural(life.memory.count, 'memory', 'memories')} · no quiet hours yet`;
+    $('state').innerHTML = `${plural(life.memory.count, 'memory', 'memories')} · no quiet hour has run yet`;
   } else {
     const end = at(h.end), stale = Date.now() - end.getTime() > 26 * 36e5;
     $('state').innerHTML = `<b>${tempWord(k, h)}</b> · ${(KIND[h.kind] || esc(h.kind)).toLowerCase()} ended ${ago(Date.now() - end.getTime())}${h.practice ? ' · practice' : ''}${stale ? ' · no hour since' : ''}`;
   }
   const v = [];
   if (h) {
-    v.push(h.model && who.model && !sameModel(h.model, who.model)
+    v.push(h.guarded
       ? `<span class="flag">ran as ${esc(modelName(h.model))}; nothing it wrote was kept</span>` : `<span class="ok">ran as ${esc(h.modelName || who.name)}</span>`);
     if (h.practice) v.push(h.check === 'rows' ? (h.untouched === false ? '<span class="flag">left something in the real memory</span>' : '<span>real memory untouched</span>') : '<span>checked the older way</span>');
     const refused = [...new Set(h.refused || [])];
@@ -55,7 +55,9 @@ function head() {
     return d.getTime();
   };
   const next = [...(life.schedule || [])].sort((a, b) => b.loaded - a.loaded || soon(a) - soon(b))[0];
-  v.push(next ? `<span>next hour ${Number.isFinite(soon(next)) ? `at ${clock(new Date(soon(next)))}` : 'scheduled'}${next.loaded ? '' : ', but not loaded'}</span>` : '<span>hours not scheduled</span>');
+  // inside Hermes the schedule is Hermes's own jobs; when they can't be read, Settings says so, and this says nothing
+  const untold = life.quietHours?.where === 'hermes' && !life.quietHours.hours;
+  if (!untold) v.push(next ? `<span>next hour ${Number.isFinite(soon(next)) ? `at ${clock(new Date(soon(next)))}` : 'scheduled'}${next.loaded ? '' : ', but not loaded'}</span>` : '<span>hours not scheduled</span>');
   const made = at(life.made), stale = Date.now() - made.getTime() > STALE_AFTER;
   v.push(`<span class="fresh">${stale ? `stopped updating ${ago(Date.now() - made.getTime())}` : `read ${ago(Date.now() - made.getTime())}`}</span>`);
   const el = $('verify'); el.innerHTML = v.join(''); el.classList.toggle('stale', stale);

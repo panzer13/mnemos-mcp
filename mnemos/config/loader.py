@@ -30,7 +30,7 @@ from .defaults import DEFAULT_CONFIG
 
 def load_config(
     config_path: str | Path | None = None,
-    env_prefix: str = "MNEMOS_",
+    env_prefix: str | None = "MNEMOS_",
 ) -> dict[str, Any]:
     """Load Mnemos configuration from defaults, JSON file, and env vars.
 
@@ -42,7 +42,8 @@ def load_config(
     Args:
         config_path: Path to a JSON configuration file. If None, looks for
             ~/.mnemos/config.json. If that doesn't exist, uses defaults only.
-        env_prefix: Prefix for environment variable overrides.
+        env_prefix: Prefix for environment variable overrides. None reads
+            the file alone, with no override from the environment.
 
     Returns:
         Merged configuration dictionary.
@@ -64,7 +65,8 @@ def load_config(
         config = _deep_merge(config, file_config)
 
     # Apply environment variable overrides
-    config = _apply_env_overrides(config, env_prefix)
+    if env_prefix is not None:
+        config = _apply_env_overrides(config, env_prefix)
 
     return config
 
@@ -127,7 +129,7 @@ def _apply_env_overrides(config: dict, prefix: str) -> dict:
     Returns:
         The modified config dict.
     """
-    for key, value in os.environ.items():
+    for key, value in _named_overrides(config, prefix):
         if not key.startswith(prefix):
             continue
         # MNEMOS_STORE_DB_PATH -> ["store", "db_path"]
@@ -142,6 +144,26 @@ def _apply_env_overrides(config: dict, prefix: str) -> dict:
             if isinstance(config[section], dict):
                 config[section][subkey] = _coerce_type(value)
     return config
+
+
+def _named_overrides(config: dict, prefix: str) -> list[tuple[str, str]]:
+    """The names and values that override the file: this process's
+    environment. Inside a host that hands the settings out (Hermes) they are
+    asked of the host instead, which answers for the profile that is speaking:
+    one gateway serves several, and its own environment is the one it was
+    started for, so a number set there was every profile's. A host answers
+    for a name and gives no list, so each name the config has is asked for."""
+    from ..llm import _find_env_key, host_secrets_active
+
+    if not host_secrets_active():
+        return list(os.environ.items())
+    names: list[str] = []
+    for section, value in config.items():
+        if isinstance(value, dict):
+            names.extend(f"{prefix}{section}_{key}".upper() for key in value)
+        elif "_" not in section:
+            names.append(f"{prefix}{section}".upper())
+    return [(name, found) for name in names if (found := _find_env_key(name)[0])]
 
 
 def _coerce_type(value: str) -> Any:

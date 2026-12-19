@@ -406,7 +406,11 @@ def embedding_choice(
         )
     key_in = "code" if gemini_api_key else _find_env_key("GEMINI_API_KEY")[1]
     if chosen == GEMINI and key_in:
-        used, model = GEMINI, os.environ.get("MNEMOS_EMBEDDING_MODEL", GEMINI_MODEL)
+        # Inside a host, from the host, for the profile speaking. Outside one,
+        # from the environment and no file, as it always was.
+        from ..simple_scope import named_in_the_environment
+
+        used, model = GEMINI, named_in_the_environment("MNEMOS_EMBEDDING_MODEL") or GEMINI_MODEL
     else:
         used, model = LOCAL, LOCAL_MODEL
     return {
@@ -419,11 +423,19 @@ def embedding_choice(
 
 
 def _configured_provider() -> str:
-    """``embeddings.provider`` in Mnemos's config, or "" when it has none."""
+    """``embeddings.provider`` in Mnemos's config, or "" when it has none.
+
+    Inside a host (Hermes), the file's choice alone, as for the model
+    (``llm.chosen_provider``). The environment there is the gateway's, set for
+    the profile it was started for, and it overrides the file
+    (MNEMOS_EMBEDDINGS_PROVIDER reads as this setting): a profile that chose
+    nothing, with a Gemini key of its own for something else, had its memory's
+    words sent to Google on that other profile's choice."""
     try:
         from ..config.loader import load_config
+        from ..llm import host_secrets_active
 
-        embeddings = load_config().get("embeddings")
+        embeddings = load_config(env_prefix=None if host_secrets_active() else "MNEMOS_").get("embeddings")
     except Exception:
         return ""
     if isinstance(embeddings, dict):
@@ -621,6 +633,72 @@ def _check_local_deps() -> bool:
             # Marked done only once the answer is known.
             _LOCAL_CHECKED = True
         return _HAS_LOCAL
+
+
+# Why recall matches words only here (``meaning_off``).
+MEANING_NOT_INSTALLED = "not installed"
+MEANING_NOT_DOWNLOADED = "not downloaded"
+MEANING_BROKEN = "broken"
+
+
+def _model_on_this_machine(model_name: str) -> bool:
+    """Whether the local model's files are in the Hugging Face cache, as
+    ``mnemos embeddings download`` leaves them. True whenever it can't be told
+    (no Hub library to say where the cache is, a cache moved somewhere this
+    doesn't look): a model is never called missing on a guess."""
+    if os.environ.get("SENTENCE_TRANSFORMERS_HOME", "").strip():
+        return True
+    try:
+        from huggingface_hub import constants
+
+        cache = Path(constants.HF_HUB_CACHE).expanduser()
+    except Exception:
+        return True
+    snapshots = cache / ("models--" + _hub_repo(model_name).replace("/", "--")) / "snapshots"
+    try:
+        return any(snapshot.is_dir() and any(snapshot.iterdir()) for snapshot in snapshots.iterdir())
+    except OSError:
+        return False
+
+
+def meaning_off(index: Any = None) -> str:
+    """Why recall matches words only here, found without loading a model:
+    ``MEANING_NOT_INSTALLED`` (the embeddings extra is missing),
+    ``MEANING_NOT_DOWNLOADED`` (the model was never fetched),
+    ``MEANING_BROKEN`` (installed, and failing; ``mnemos doctor`` says why), or
+    ``""`` when meaning search can run, or it can't be told.
+
+    ``index`` is a process's own ``EmbeddingIndex``, when it has one: what it
+    found outranks a guess. Without one (a hook's process), only what costs
+    nothing is looked at: whether the package can be found, and the model's
+    files. Nothing is imported but the Hub's constants. Never raises: it
+    decides a line that's added to what an agent reads, and that line is
+    never worth a failure."""
+    try:
+        import importlib.util
+
+        if index is not None:
+            if not getattr(index, "available", False):
+                reason = str(getattr(index, "unavailable_reason", "") or "")
+                if "is not installed" in reason:
+                    return MEANING_NOT_INSTALLED
+                if "failed to load from this machine" in reason:
+                    return MEANING_NOT_DOWNLOADED
+                return MEANING_BROKEN
+            embedder = getattr(index, "_embedder", None)
+            if not isinstance(embedder, _LocalEmbedder) or getattr(index, "_verified", False):
+                return ""
+            return "" if _model_on_this_machine(embedder.model_name) else MEANING_NOT_DOWNLOADED
+        choice = embedding_choice()
+        if choice["provider"] == GEMINI:
+            return ""
+        if _LOCAL_CHECKED and not _HAS_LOCAL:
+            return MEANING_NOT_INSTALLED if "is not installed" in (_LOCAL_UNAVAILABLE or "") else MEANING_BROKEN
+        if not _HAS_LOCAL and importlib.util.find_spec("sentence_transformers") is None:
+            return MEANING_NOT_INSTALLED
+        return "" if _model_on_this_machine(choice["model"]) else MEANING_NOT_DOWNLOADED
+    except Exception:
+        return ""
 
 
 # torch says this once, on macOS, when sentence-transformers is imported. It
@@ -828,7 +906,13 @@ def _load_local_model(model_name: str) -> Any:
 
 def _limit_threads() -> None:
     """At most ``LOCAL_THREADS`` threads for the model's work in this process.
-    Only a process that loads the model imports torch."""
+    Only a process that loads the model imports torch. Not inside a host
+    (Hermes): that process is the host's, and whatever else runs in it has
+    its own use for torch's threads."""
+    from ..llm import host_secrets_active
+
+    if host_secrets_active():
+        return
     try:
         import torch
     except ImportError:  # no torch, no model: the load reports why
@@ -1121,7 +1205,7 @@ class EmbeddingIndex:
         With ``add``, a writable index adds it, marking each row there scheme
         1, in one transaction; the value is written into every row, because
         some SQLite builds report an added column's default as NULL in
-        ``integrity_check``, which the store runs on every open. A column
+        ``integrity_check``, which the store runs on its first open. A column
         another process added first, or a lock held past the wait, leaves the
         table as it finds it, and a later pass adds it. Never raises."""
         if self._scheme_marked:

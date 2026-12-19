@@ -388,8 +388,27 @@ def _first_session(agent_id: str, harness: str, db: Path) -> str:
     return "\n".join(settle + ([lines] if lines else []))
 
 
-def test_hermes_is_asked_in_its_own_true_words_and_off_unless_yes(agents, tmp_path):
+def test_inside_hermes_the_setup_part_leaves_the_hours_to_the_ritual(agents, tmp_path):
+    """Inside Hermes (its provider declares the harness) the hours come one at
+    a time at the ritual's end (tests/test_hermes_offers_its_quiet_hours.py):
+    nothing about them, and no connect line, in what is settled first."""
     text = _first_session("hermes", "hermes", tmp_path / "h.db")
+
+    assert "Quiet hours" not in text and "--hours" not in text
+
+
+def test_hermes_is_asked_in_its_own_true_words_and_off_unless_yes(agents, tmp_path, monkeypatch):
+    """Hermes reached another way (its MCP server, which connect marks with
+    MNEMOS_HARNESS) is asked as before: it has no mnemos_hour there."""
+    from mnemos.simple_runtime import MnemosRuntime
+
+    monkeypatch.setenv("MNEMOS_HARNESS", "hermes")
+    runtime = MnemosRuntime(db_path=str(tmp_path / "h.db"), agent_id="hermes")
+    try:
+        settle, lines = runtime._other_setup_part(hs.get("hermes"))
+    finally:
+        runtime.close()
+    text = "\n".join(settle + ([lines] if lines else []))
 
     assert "Quiet hours: no one has asked" in text
     assert "the model and provider Hermes is set to use" in text
@@ -407,7 +426,7 @@ def test_openclaw_is_asked_the_same_in_its_own_words(agents, tmp_path):
     assert "Anthropic" not in text
 
 
-@pytest.mark.parametrize("key,vendor", [("codex", "OpenAI"), ("grok", "xAI"), ("gemini", "Google")])
+@pytest.mark.parametrize("key,vendor", [("grok", "xAI"), ("gemini", "Google")])
 def test_an_agent_that_cannot_schedule_says_who_sees_an_hour_and_offers_the_hand_off(agents, tmp_path, key, vendor):
     text = _first_session(key, key, tmp_path / f"{key}.db")
 
@@ -419,9 +438,9 @@ def test_an_agent_that_cannot_schedule_says_who_sees_an_hour_and_offers_the_hand
 
 
 def test_once_asked_it_is_not_asked_again(agents, tmp_path):
-    state.record_hours_choice("hermes", "no")
+    state.record_hours_choice("openclaw", "no")
 
-    text = _first_session("hermes", "hermes", tmp_path / "h.db")
+    text = _first_session("openclaw", "openclaw", tmp_path / "o.db")
 
     assert "no one has asked" not in text
     assert "--hours --write" not in text
@@ -432,7 +451,7 @@ def test_claude_codes_words_and_defaults_are_as_they_were():
 
     assert "they run Claude Code on its own, on their Claude plan" in _HOURS_TOLD
     assert "goes to Anthropic" in _HOURS_TOLD
-    assert hs.get("claude-code").hours.vendor == "Anthropic"
+    assert hs.get("claude-code").hours.vendor.startswith("Anthropic")
 
 
 @pytest.mark.parametrize("key", ["hermes", "openclaw"])
@@ -445,7 +464,7 @@ def test_uninstall_says_what_it_would_remove_and_removes_the_jobs_only_with_writ
     assert "the quiet hours (3 jobs) in its scheduler" in capsys.readouterr().out
     assert len(held(jobs)) == 3
 
-    main(["uninstall", "--write"])
+    main(["uninstall", "--all", "--write"])
     assert "the quiet hours (3 jobs) removed from its scheduler" in capsys.readouterr().out
     assert held(jobs) == []
 
@@ -454,3 +473,10 @@ def test_claude_codes_words_in_the_table_are_the_words_it_always_told():
     from mnemos.simple_runtime import _HOURS_TOLD
 
     assert hs.get("claude-code").hours.cost == _HOURS_TOLD
+
+
+def test_codex_first_session_offers_the_native_dream(agents, tmp_path):
+    text = _first_session("codex", "codex", tmp_path / "codex.db")
+    assert "hours runner codex --write" in text
+    assert "Codex account" in text and "OpenAI" in text and "--handoff" in text
+    assert "Claude plan" not in text

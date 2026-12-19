@@ -248,10 +248,20 @@ def main(argv: list[str] | None = None) -> int:
             "forget, journal, notes, reply or note; each answer is one line on stdout, "
             '{"id": ..., "result": ...} with what the one-shot --json command prints, or '
             '{"id": ..., "error": "<one sentence>"}. The meaning model loads once, in the '
-            "background, as it starts. It ends when stdin closes."
+            "background, as it starts. It ends when stdin closes. For a host, it also answers "
+            "hello, notebook, summary, read, hours and shared (docs/host-interface.md)."
         ),
     )
     _scope_options(p_interface)
+    p_interface.add_argument(
+        "--as-person", action="store_true",
+        help="Every write is the person's, whatever the shell it runs in says (CLAUDECODE, AI_AGENT)",
+    )
+    p_interface.add_argument(
+        "--strict-scope", action="store_true",
+        help="Take the scope from all four scope flags and never the environment or the config; "
+             "with any missing, end at once and say which",
+    )
 
     # ── consolidate ──
     p_cons = sub.add_parser("consolidate", help="Run a consolidation cycle")
@@ -342,7 +352,8 @@ def main(argv: list[str] | None = None) -> int:
     p_life.add_argument("--dry-run", action="store_true",
                         help="Print what would be gathered and run, and run nothing")
     p_life.add_argument("--config-dir",
-                        help="Which Claude login pays, e.g. ~/.claude-2 (sets CLAUDE_CONFIG_DIR for the hour)")
+                        help="Which login pays: Claude's, e.g. ~/.claude-2 (CLAUDE_CONFIG_DIR), "
+                             "or with --runner codex, Codex's (CODEX_HOME)")
     p_life.add_argument("--store-copy", action="store_true",
                         help="Run the hour on a copy of the store; the live store is not touched")
     p_life.add_argument("--max-minutes", type=float)
@@ -351,8 +362,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print the hour's prompt for the agent to take in its own session, "
                              "run nothing, and record the hour. Needs no claude; works for any agent")
     p_life.add_argument("--runner", default="claude-code", metavar="AGENT",
-                        help="Whose command runs the hour built in. Only claude-code does; "
-                             "any other agent has the hour handed to it (--handoff)")
+                        help="Whose command runs the hour built in: claude-code runs all three, "
+                             "codex only the dream; any other agent has the hour handed to it "
+                             "(--handoff)")
+    p_life.add_argument("--model", default=None, metavar="ID",
+                        help="With --runner codex: the model Codex runs the dream with (else "
+                             "MNEMOS_HOUR_MODEL, the one chosen with mnemos hours runner, or its "
+                             "memory's own when that isn't Claude). With --handoff: whose questions "
+                             "it gives")
 
     # ── notes ──
     p_notes = sub.add_parser(
@@ -747,6 +764,13 @@ def main(argv: list[str] | None = None) -> int:
         help="Leave out the cue, the hook that brings the memories that bear on each message",
     )
     p_connect.add_argument(
+        "--no-stop", action="store_true",
+        help=(
+            "Claude Code: leave out the keep reminder, the Stop hook that asks once a "
+            "session whether something is worth keeping when it kept nothing"
+        ),
+    )
+    p_connect.add_argument(
         "--no-upkeep", action="store_true",
         help="Don't schedule upkeep between sessions",
     )
@@ -817,6 +841,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Print, for the model, the memories that may bear on a message (UserPromptSubmit)",
     )
     _scope_options(p_hook_prompt)
+    p_hook_stop = hook_sub.add_parser(
+        "stop",
+        help=(
+            "Once a session, when it did real work and kept nothing in memory, ask the "
+            "agent whether something is worth keeping (Stop)"
+        ),
+    )
+    _scope_options(p_hook_stop)
+    for hook_parser in (p_hook_start, p_hook_prompt):
+        hook_parser.add_argument(
+            "--codex-origin", action="store_true",
+            help="Read explicit project and chat labels from local Codex state",
+        )
 
     # ── hooks ──
     p_hooks = sub.add_parser(
@@ -830,8 +867,8 @@ def main(argv: list[str] | None = None) -> int:
             "Install the SessionStart hook, which wakes the agent with its memory, "
             "and the cue (a UserPromptSubmit hook, or BeforeAgent in Gemini CLI) that "
             "brings the memories that may bear on each message. With --write it also schedules "
-            "upkeep between sessions, and at a terminal asks once about quiet hours "
-            "(Claude Code)."
+            "upkeep between sessions, and for Claude Code says whether the quiet hours are on "
+            "(they stay off until the person chooses them: mnemos hours)."
         ),
     )
     p_hooks_install.add_argument(
@@ -861,6 +898,15 @@ def main(argv: list[str] | None = None) -> int:
     # written when it had to be asked for.
     cue_choice.add_argument("--prompt", action="store_true", help=argparse.SUPPRESS)
     p_hooks_install.add_argument(
+        "--no-stop",
+        action="store_true",
+        help=(
+            "Claude Code: leave out the keep reminder, the Stop hook that asks once a session "
+            "whether something is worth keeping when it did real work and kept nothing (on by "
+            "default). Removes one an earlier install added."
+        ),
+    )
+    p_hooks_install.add_argument(
         "--no-upkeep",
         action="store_true",
         help="With --write, don't schedule upkeep between sessions (on by default)",
@@ -889,23 +935,24 @@ def main(argv: list[str] | None = None) -> int:
                 "--hours",
                 action="store_true",
                 help=(
-                    "Also schedule the quiet hours: an hour a day that's the agent's "
+                    "Also schedule all three quiet hours: an hour a day that's the agent's "
                     "own, half an hour for the day's work, and a short time each night "
-                    "to dream over its memory. They run Claude on its own and use your "
-                    "Claude plan."
+                    "to dream over its memory. They run Claude Code on its own, on your "
+                    "Claude plan or through the model endpoint your Claude Code is set to use. "
+                    "To choose them one by one: mnemos hours."
                 ),
             )
             _p.add_argument(
                 "--mine-at", type=_clock, default=None, metavar="HH:MM",
-                help="With --hours: when the agent's own hour starts (default 08:00)",
+                help="With --hours: when the agent's own hour starts (default: the time it has, or 08:00)",
             )
             _p.add_argument(
                 "--ours-at", type=_clock, default=None, metavar="HH:MM",
-                help="With --hours: when the half hour for the day's work starts (default 19:00)",
+                help="With --hours: when the half hour for the day's work starts (default: the time it has, or 19:00)",
             )
             _p.add_argument(
                 "--dream-at", type=_clock, default=None, metavar="HH:MM",
-                help="With --hours: when the dream starts (default 03:30, after the deep upkeep at 03:00)",
+                help="With --hours: when the dream starts (default: the time it has, or 03:30, after the deep upkeep at 03:00)",
             )
         if _name == "uninstall":
             _p.add_argument(
@@ -914,11 +961,98 @@ def main(argv: list[str] | None = None) -> int:
                 help="Remove only the quiet hours, and keep upkeep",
             )
 
+    # ── hours ──
+    p_hours = sub.add_parser(
+        "hours",
+        help="See the quiet hours, and turn each one on or off",
+        description=(
+            "The quiet hours are time between sessions that's the agent's own: its own "
+            "hour (mine), half an hour for the day's work (ours) and a short dream each "
+            "night (dream). Each is off until you turn it on. They run Claude Code on its "
+            "own, on your Claude plan or through the model endpoint your Claude Code is set "
+            "to use, with any model it reaches; or Codex runs the dream alone, on your Codex "
+            "account (mnemos hours runner codex). Without --write, on, off, keep, model and "
+            "runner only say what they would change."
+        ),
+    )
+    _scope_options(p_hours)
+    p_hours.add_argument("--json", action="store_true", help="Print them as JSON")
+    hours_sub = p_hours.add_subparsers(dest="hours_command")
+    for _name, _help in (
+        ("on", "Turn hours on, or change one that's on"),
+        ("off", "Turn hours off"),
+        ("keep", "Keep them as they are, and note that you've heard about them"),
+    ):
+        _p = hours_sub.add_parser(_name, help=_help)
+        _scope_options(_p)
+        if _name != "keep":
+            _p.add_argument("hour", nargs="*", metavar="HOUR", help="mine, ours, dream or all")
+        if _name == "on":
+            _p.add_argument("--at", default=None, metavar="HH:MM",
+                            help="When it starts, on the 24-hour clock (one hour at a time)")
+            _p.add_argument("--minutes", default=None, metavar="N",
+                            help="How long it may last: a whole number of minutes, 5 to 120")
+            _online = _p.add_mutually_exclusive_group()
+            _online.add_argument("--online", dest="online", action="store_const", const=True,
+                                 default=None,
+                                 help="Let it search and read the web (its own hour and our hour only)")
+            _online.add_argument("--offline", dest="online", action="store_const", const=False,
+                                 help="Keep it off the internet (the default)")
+        _p.add_argument("--write", action="store_true",
+                        help="Make the change instead of saying what it would be")
+    _p = hours_sub.add_parser(
+        "model",
+        help="Choose the model the hours run, for every agent on this machine, or auto",
+        description=(
+            "The model the quiet hours give Claude Code (its --model), kept as life.model in "
+            "~/.mnemos/config.json. auto takes the choice out: then each hour runs its memory's "
+            "own model (for a mind with a name, the one it last introduced itself with), else "
+            "the model your Claude Code is set to use. MNEMOS_HOUR_MODEL in the environment "
+            "still comes first. A model that isn't Claude needs Claude Code pointed at its "
+            "endpoint (SETUP.md, \"Quiet hours with any model\")."
+        ),
+    )
+    _scope_options(_p)
+    _p.add_argument("model", metavar="MODEL", help="A model id, as Claude Code's --model takes it, or auto")
+    _p.add_argument("--write", action="store_true",
+                    help="Make the change instead of saying what it would be")
+    _p = hours_sub.add_parser(
+        "runner",
+        help="Choose who runs this agent's hours: claude-code (all three) or codex (the dream only)",
+        description=(
+            "Who runs this agent's quiet hours. claude-code runs all three, as they always "
+            "have. codex runs only the dream, through `codex exec`, walled in to its memory's "
+            "own tools, on your Codex account: it uses some of its usage, and what it thinks "
+            "over goes to OpenAI. Choosing codex turns its own hour and our hour off when "
+            "they're on, and turns nothing on. It needs Codex 0.167 or newer, and the model "
+            "in Codex's cached catalog (run Codex once with it). Without --write, it only says "
+            "what it would change."
+        ),
+    )
+    _scope_options(_p)
+    _p.add_argument("runner", metavar="RUNNER", help="claude-code or codex")
+    _p.add_argument("--model", default=None, metavar="ID",
+                    help="With codex: the model Codex runs the dream with, or auto for its "
+                         "memory's own (when that isn't Claude)")
+    _p.add_argument("--write", action="store_true",
+                    help="Make the change instead of saying what it would be")
+
     # ── uninstall ──
     p_uninstall = sub.add_parser(
         "uninstall",
-        help="Take Mnemos out of Claude Code, Claude Desktop and Codex, and unschedule its jobs; the memories stay",
+        help="Take Mnemos out of one agent (mnemos uninstall codex), or with --all out of every agent "
+             "and unschedule its jobs; the memories stay",
     )
+    p_uninstall.add_argument(
+        "agent", nargs="?", default=None,
+        help="The one agent to take Mnemos out of: claude-code, claude-desktop, codex, gemini, grok, "
+             "openclaw or hermes. Every other agent is left as it is",
+    )
+    p_uninstall.add_argument(
+        "--all", action="store_true",
+        help="Every agent at once, and the scheduled jobs. Every mind here loses its memory's hooks and servers",
+    )
+    p_uninstall.add_argument("--profile", default=None, help="With hermes: the profile to take it out of")
     _scope_options(p_uninstall)
     p_uninstall.add_argument("--name", default="mnemos", help="The MCP server's name (default mnemos)")
     p_uninstall.add_argument(
@@ -1001,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
         "hooks": _cmd_hooks,
         "connect": _cmd_connect,
         "daemon": _cmd_daemon,
+        "hours": _cmd_hours,
         "uninstall": _cmd_uninstall,
         "backup": _cmd_backup,
         "embeddings": _cmd_embeddings,
@@ -1021,7 +1156,7 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     ships with the package and upgrades with it, instead of going stale in
     a copy someone's harness wrote out months ago.
     """
-    if getattr(args, "hook_command", None) in ("prompt", "session-start"):
+    if getattr(args, "hook_command", None) in ("prompt", "session-start", "stop"):
         # Another harness running Claude Code's hooks (Grok imports them): do
         # nothing, no output and no write. Anything it printed would not reach
         # its model, and a wake would count a day lived that no Claude Code
@@ -1032,8 +1167,10 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             return 0
     if getattr(args, "hook_command", None) == "prompt":
         return _hook_prompt(args)
+    if getattr(args, "hook_command", None) == "stop":
+        return _hook_stop(args)
     if getattr(args, "hook_command", None) != "session-start":
-        print("Usage: mnemos hook session-start|prompt", file=sys.stderr)
+        print("Usage: mnemos hook session-start|prompt|stop", file=sys.stderr)
         return 1
 
     # A memory hiccup must never cost someone their session. Every failure
@@ -1048,8 +1185,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
     # The payload can name the model starting the session (Claude Code sends
     # `model` on SessionStart when it has one), always names the session
     # (`session_id`, the same id its MCP servers get as CLAUDE_CODE_SESSION_ID,
-    # kept across compaction) and says where it works (`cwd`). Those are the
-    # only uses made of it: the packet can then say whether the reader wrote a
+    # kept across compaction) and says where it works (`cwd`). With
+    # --codex-origin, explicit local project assignments enrich it too. The
+    # packet can then say whether the reader wrote a
     # handoff, hand a session its own note first, and rank what the reader is
     # carrying by the folder and repository it works in. The folder ranks; it
     # never chooses whose memory this is.
@@ -1069,17 +1207,23 @@ def _cmd_hook(args: argparse.Namespace) -> int:
         wake = "full"
     if wake == "off":
         return 0
+    payload = {}
     reader_model = ""
     reader_session = ""
     workdir = ""
     environ: dict[str, str] = dict(os.environ)
     try:
-        from .authorship import clean_model_id, clean_session_id
+        from .authorship import clean_model_id
+        from .attribution import hook_origin
 
         payload = json.loads(bytes(received).decode("utf-8")) if received.strip() else {}
         if isinstance(payload, dict):
+            if getattr(args, "codex_origin", False):
+                from .integrations.codex_origin import enrich_local_payload
+
+                payload = enrich_local_payload(payload)
             reader_model = clean_model_id(payload.get("model"))
-            reader_session = clean_session_id(payload.get("session_id"))
+            reader_session = hook_origin(payload).get("thread_id", "")
             if isinstance(payload.get("cwd"), str):
                 workdir = payload["cwd"]
         if reader_session:
@@ -1106,6 +1250,9 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             return 0
         store = EngramStore(scope.db_path)
         try:
+            from .attribution import hook_origin, register_hook_origin
+
+            register_hook_origin(store, payload, scope)
             # Who is reading, found the way the MCP server finds who is
             # writing: the operator's setting, what the harness said (or, when
             # it said nothing, what this session last introduced itself as),
@@ -1127,6 +1274,16 @@ def _cmd_hook(args: argparse.Namespace) -> int:
             person_name = getattr(args, "person_name", None)
             if person_name is None:
                 person_name = environ.get("MNEMOS_PERSON_NAME", "")
+            # While recall matches words only, the wake ends by saying so, in
+            # one line within the packet's budget. Only a look at what is
+            # installed: nothing is loaded, and nothing fails the wake.
+            try:
+                from .interface.context_packet import words_only_wake_line
+                from .store import embedding_index
+
+                words_only = words_only_wake_line(embedding_index.meaning_off())
+            except Exception:
+                words_only = ""
             packet = build_context_packet(
                 store,
                 args.query,
@@ -1141,12 +1298,31 @@ def _cmd_hook(args: argparse.Namespace) -> int:
                 workdir=workdir,
                 person_name=person_name,
                 wake=wake,
+                footer=words_only,
+                reader_project_id=hook_origin(payload).get("project_id", ""),
             )
             # Waking is living: the day counts on the agent's own clock.
             try:
                 store.mark_lived(scope.agent_id)
             except Exception:
                 pass
+            # An agent that already had Mnemos, whose person hasn't answered
+            # about the quiet hours since each became theirs to choose: what's
+            # new, after the packet, as mnemos_context gives it. Only with a
+            # packet to follow (an empty wake sends the agent to mnemos_context,
+            # which carries it), and never at the packet's cost.
+            new_since = None
+            if (packet.get("prompt") or "").strip():
+                try:
+                    from .simple_runtime import hook_existing_agent_block
+
+                    new_since = hook_existing_agent_block(
+                        store, agent_id=scope.agent_id, person_id=scope.person_id,
+                        project_scope=scope.project_scope, db_path=scope.db_path,
+                        session=reader_session,
+                    )
+                except Exception:
+                    new_since = None
         finally:
             store.close()
         text = (packet.get("prompt") or "").strip()
@@ -1172,6 +1348,8 @@ def _cmd_hook(args: argparse.Namespace) -> int:
 
     if not text:
         return 0
+    if new_since:
+        text = f"{text}\n\n{new_since}"
 
     print(json.dumps({
         "hookSpecificOutput": {
@@ -1207,7 +1385,15 @@ def _hook_prompt(args: argparse.Namespace) -> int:
         payload = json.loads(raw.decode("utf-8")) if raw.strip() else None
         if not isinstance(payload, dict):
             return 0
+        if getattr(args, "codex_origin", False):
+            from .integrations.codex_origin import enrich_local_payload
+
+            payload = enrich_local_payload(payload)
         scope = _cli_scope(args)
+        if "mnemos_origin" in payload:
+            from .attribution import register_prompt_origin
+
+            register_prompt_origin(scope.db_path, payload, scope)
         # The answer names the event it answers, as the harness named it.
         event = payload.get("hook_event_name")
         event = event if event in cue.PROMPT_EVENTS else "UserPromptSubmit"
@@ -1232,6 +1418,49 @@ def _hook_prompt(args: argparse.Namespace) -> int:
     except BaseException as exc:  # a hook never breaks a prompt, even on Ctrl-C
         if not isinstance(exc, (cue.HookTimeout, cue.StoreBusy)):
             print(f"[mnemos hook] {type(exc).__name__}: {exc}", file=sys.stderr)
+    finally:
+        if finished is not None:
+            finished.set()
+    return 0
+
+
+def _hook_stop(args: argparse.Namespace) -> int:
+    """What an installed Stop hook runs (``mnemos hook stop``): once a
+    session, when it did real work and kept nothing in memory, a question for
+    the agent, given as the hook's ``additionalContext`` (see ``mnemos.stop``).
+
+    Silent and 0 on everything else: an error, an unexpected payload, a store
+    that isn't there, running out of time. Run as the command, the process
+    also ends at its hard stop whatever it is doing."""
+    import time
+
+    from . import cue, stop
+
+    started = time.monotonic()
+    finished = cue.arm_hard_stop(stop.STOP_HARD_SECONDS) if getattr(args, "command_line", False) else None
+    try:
+        raw = cue.read_payload(sys.stdin, deadline=started + 0.25)
+        payload = json.loads(raw.decode("utf-8")) if raw.strip() else None
+        if not isinstance(payload, dict):
+            return 0
+        scope = _cli_scope(args)
+        text = stop.stop_hook(
+            payload,
+            db_path=scope.db_path,
+            agent_id=scope.agent_id,
+            person_id=scope.person_id,
+            project_scope=scope.project_scope,
+            deadline=started + stop.STOP_BUDGET,
+        )
+        if text:
+            out = json.dumps({
+                "hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": text},
+            }, ensure_ascii=False)
+            if finished is not None:
+                finished.set()
+            _write_whole(out + "\n")
+    except BaseException:  # a hook never breaks a turn's end, even on Ctrl-C
+        pass
     finally:
         if finished is not None:
             finished.set()
@@ -1301,10 +1530,23 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 1
 
-    blueprint = _blueprint(
-        args, hours=command == "install" and hours, mine_at=mine_at, ours_at=ours_at,
-        dream_at=dream_at,
-    )
+    hour_plan = None
+    if hours and command in ("install", "uninstall"):
+        # All three, through the one way the hours change (``_hours_plan``):
+        # each at the time given, else the time it has. Install schedules the
+        # upkeep again with this mnemos, so the hours run this one too: the
+        # same program as the upkeep, as it is once this is done.
+        on = command == "install"
+        # With the Codex runner only the dream runs: install turns it on, and
+        # the other two off (``_codex_only_dream``).
+        codex = on and _state.hour_runner(_cli_scope(args).agent_id)["runner"] == "codex"
+        hour_plan = _hours_plan(
+            args, {kind: on and not (codex and kind != "dream") for kind in _state.HOUR_KINDS},
+            at={kind: when for kind, when in zip(_state.HOUR_KINDS, (mine_at, ours_at, dream_at))
+                if when and not (codex and kind != "dream")},
+            refresh=on, follow_upkeep=not on,
+        )
+    blueprint = hour_plan["blueprint"] if hour_plan and "blueprint" in hour_plan else _blueprint(args)
     backend = blueprint["backend"]
 
     if backend == "unsupported":
@@ -1320,8 +1562,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
     if command == "status":
         return _daemon_status(blueprint)
     if command == "uninstall":
-        return _daemon_uninstall(blueprint, write=args.write, only_hours=hours)
-    return _daemon_install(blueprint, write=args.write, hours=hours)
+        return _daemon_uninstall(blueprint, write=args.write, hour_plan=hour_plan)
+    return _daemon_install(blueprint, write=args.write, hour_plan=hour_plan)
 
 
 def _blueprint(
@@ -1331,49 +1573,135 @@ def _blueprint(
     mine_at: tuple[int, int] | None = None,
     ours_at: tuple[int, int] | None = None,
     dream_at: tuple[int, int] | None = None,
+    backend: str | None = None,
+    jobs_mnemos: dict | None = None,
+    runner: str | None = None,
+    codex_model: str | None = None,
 ) -> dict:
     """What would be scheduled for this command's scope (``scheduler.plan``).
 
-    With ``hours``, the quiet hours' environment is found now, the claude
-    command and the Claude login, because a job started in the background
-    finds neither. Without a claude command they can't be scheduled
-    (``hours_ready`` is false)."""
+    With ``hours``, the quiet hours' environment is found now, the hours'
+    command and its login, because a job started in the background finds
+    neither: the claude command and the Claude login, or with the Codex
+    runner the codex command and its CODEX_HOME. Without that command they
+    can't be scheduled (``hours_ready`` is false). The hours run the mnemos
+    in ``jobs_mnemos`` (``scheduler.background_mnemos``) when it is given,
+    with the PATH it carries; else this command's own, as the upkeep does.
+
+    ``runner`` and ``codex_model`` are who runs the hours and Codex's model
+    (``state.hour_runner``), the ones kept for this agent when not given.
+    The blueprint says them as ``runner`` and ``codex_model``."""
     from .setup import scheduler
 
     scope = _cli_scope(args)
+    kept = _state.hour_runner(scope.agent_id)
+    runner = runner or kept["runner"]
+    codex_model = kept["model"] if codex_model is None else codex_model
+    codex = runner == "codex"
     mnemos_command = _mnemos_command()
+    hours_mnemos = (jobs_mnemos or {}).get("command") or mnemos_command
     hour_env = None
     if hours:
-        claude = scheduler.find_claude()
-        if claude:
+        command = scheduler.find_codex() if codex else scheduler.find_claude()
+        if command:
             hour_env = scheduler.hour_environment(
-                claude_bin=claude,
-                mnemos_command=mnemos_command,
-                config_dir=os.environ.get("CLAUDE_CONFIG_DIR") or None,
+                claude_bin=command,
+                mnemos_command=hours_mnemos,
+                config_dir=os.environ.get("CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR") or None,
+                path=((jobs_mnemos or {}).get("environment") or {}).get("PATH"),
+                runner=runner,
             )
-    return scheduler.plan(
+    blueprint = scheduler.plan(
         agent_id=scope.agent_id,
         mnemos_command=mnemos_command,
         scope_args=_scope_args(args),
-        hours=scheduler.hour_jobs(mine_at=mine_at, ours_at=ours_at, dream_at=dream_at),
+        hours=scheduler.hour_jobs(mine_at=mine_at, ours_at=ours_at, dream_at=dream_at,
+                                  runner=runner, model=codex_model if codex else None),
         hour_env=hour_env,
+        backend=backend,
+        hours_mnemos=hours_mnemos,
     )
+    blueprint.update(runner=runner, codex_model=codex_model if codex else "", hour_env=hour_env)
+    return blueprint
 
 
 # What the quiet hours are, said wherever they're offered or scheduled: what
 # they cost the person, up to an hour and a half a day of Claude on their plan.
 QUIET_HOURS = (
     "up to an hour a day that's its own, half an hour for the day's work, and a "
-    "short time each night to dream over its memory; they run Claude on its own "
-    "and use your Claude plan"
+    "short time each night to dream over its memory; they run Claude Code on its own, "
+    "on your Claude plan or through the model endpoint your Claude Code is set to use"
 )
-QUIET_HOURS_QUESTION = f"Quiet hours give the agent {QUIET_HOURS}. Turn them on? [Y/n] "
-_HOURS_ON = "mnemos daemon install --hours --write"
-_HOURS_OFF = "mnemos daemon uninstall --hours --write"
 _NO_CLAUDE = (
     "they run Claude Code's claude command, and none was found (on your PATH, "
     "or in MNEMOS_CLAUDE_BIN)"
 )
+_NO_CODEX = (
+    "Codex runs the dream with its codex command, and none was found (on your PATH, "
+    "or in MNEMOS_CODEX_BIN)"
+)
+# What the dream is when Codex runs it, said wherever it's offered or scheduled:
+# what it costs the person, and who sees what's thought over in it.
+CODEX_DREAM = (
+    "Codex runs only the dream, a short time each night over its memory, walled in to "
+    "its memory's own tools; it runs on your Codex account, so it uses some of its usage, "
+    "and what it thinks over in it goes to OpenAI"
+)
+
+
+def _no_runner(runner: str) -> str:
+    """Why no hour can be scheduled: the hours' command wasn't found."""
+    return _NO_CODEX if runner == "codex" else _NO_CLAUDE
+
+
+def _codex_only_dream(args: argparse.Namespace) -> str:
+    """Why an own hour or our hour can't be turned on while Codex runs this
+    agent's hours, and what to do instead."""
+    return ("Codex runs only the dream, so its own hour and our hour can't be turned on while "
+            "Codex runs this agent's hours. To run them through Claude Code: "
+            f"{_for_this_memory(args, 'hours', 'runner', 'claude-code', '--write')}. "
+            "To take one in a session instead: "
+            f"{_for_this_memory(args, 'life', '--hour', 'mine', '--handoff')}.")
+
+
+def _codex_ready(scope, codex_model: str) -> tuple[str, str]:
+    """Whether Codex can run this agent's dream as it would be scheduled:
+    ``(model, "")``, or ``("", why not)``, in words. The model is the one
+    the dream's job would run (``codex_model``, else its memory's own when
+    that isn't Claude: ``life.codex_mind``, without this shell's
+    MNEMOS_HOUR_MODEL, which the job doesn't have, and without a model kept
+    before, since ``codex_model`` is the choice being made). Codex is found here the
+    way the job's blueprint finds it (``scheduler.find_codex``, with this
+    shell's CODEX_HOME), whatever a plan happens to reschedule, and asked,
+    reading only: its version, the model's cached catalog entry, and its
+    managed policy (``codex_dream``). Nothing is run with a model and
+    nothing is written."""
+    from .setup import scheduler
+
+    try:
+        from . import codex_dream, life
+    except ImportError as exc:  # the runner locks with fcntl, which Windows lacks
+        return "", f"the quiet hours can't run on this system ({exc}); they run on macOS and Linux."
+    command = scheduler.find_codex()
+    if not command:
+        return "", f"{_NO_CODEX}."
+    path = Path(scope.db_path).expanduser()
+    model = codex_model
+    why = "Choose a Codex model: mnemos hours runner codex --model <model-id> --write."
+    try:
+        if path.exists():
+            model, _identity, why = life.codex_mind(path, {
+                "agent_id": scope.agent_id, "person_id": scope.person_id,
+                "project_scope": scope.project_scope,
+            }, model=codex_model or None, environ={}, kept=codex_model)
+        if not model:
+            return "", why
+        config_dir = os.environ.get("CODEX_HOME") or None
+        codex_dream.model_catalog(model, config_dir)
+        codex_dream.isolation(command, config_dir)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return "", str(exc)
+    return model, ""
 
 
 def _print_job(entry: dict) -> None:
@@ -1386,13 +1714,17 @@ def _print_job(entry: dict) -> None:
     print(f"    log:      {entry['log']}")
 
 
-def _daemon_install(blueprint: dict, *, write: bool, hours: bool = False) -> int:
+def _daemon_install(blueprint: dict, *, write: bool, hour_plan: dict | None = None) -> int:
+    """Upkeep, and with ``hour_plan`` all three quiet hours, through the one
+    way the hours change (``_hours_apply``)."""
     from .setup import scheduler as _scheduler
 
     backend = blueprint["backend"]
     agent_id = blueprint["agent_id"]
     entries = list(blueprint["entries"])
-    no_claude = hours and not blueprint["hours_ready"]
+    hours = hour_plan is not None
+    no_claude = hours and bool(hour_plan["schedule"]) and not hour_plan["ready"]
+    codex = hours and hour_plan.get("runner") == "codex"
 
     print(f"Scheduler:   {backend}")
     print(f"Agent:       {agent_id}")
@@ -1405,12 +1737,15 @@ def _daemon_install(blueprint: dict, *, write: bool, hours: bool = False) -> int
             f"(set MNEMOS_LLM_PROVIDER and a key, then reinstall)"
         )
     if no_claude:
-        print(f"\n  The quiet hours are not scheduled: {_NO_CLAUDE}.")
+        print(f"\n  The quiet hours are not scheduled: {_no_runner(hour_plan['runner'])}.")
+    elif codex:
+        print(f"\n  {CODEX_DREAM[0].upper() + CODEX_DREAM[1:]}. Its own hour and our hour stay off.")
+        for entry in hour_plan["schedule"]:
+            _print_job(entry)
     elif hours:
         print(f"\n  Quiet hours give the agent {QUIET_HOURS}.")
-        for entry in blueprint["hours"]:
+        for entry in hour_plan["schedule"]:
             _print_job(entry)
-        entries += blueprint["hours"]
 
     retired = _scheduler.retired_installed(
         blueprint, _read_crontab_safe() if backend == "crontab" else ""
@@ -1429,13 +1764,24 @@ def _daemon_install(blueprint: dict, *, write: bool, hours: bool = False) -> int
         print("\nThis is a preview. Re-run with --write to schedule these jobs.")
         return 1 if no_claude else 0
 
+    if codex and hour_plan["schedule"] and not no_claude:
+        # Codex is asked first, so a dream it can't run changes nothing.
+        _model, why = _codex_ready(hour_plan["scope"], hour_plan["codex_model"])
+        if why:
+            print(f"Codex can't run the dream yet: {why}", file=sys.stderr)
+            return 1
+        hour_plan["checked"] = True
     try:
         _apply_schedule(blueprint, entries, retired)
     except (OSError, RuntimeError) as exc:
         print(f"Failed to activate background maintenance: {exc}", file=sys.stderr)
         return 1
     if hours and not no_claude:
-        _state.record_hours_choice(agent_id, "yes")
+        failed = _hours_apply(hour_plan, answered=False)
+        if failed:
+            print(f"Failed to activate background maintenance: {failed}", file=sys.stderr)
+            return 1
+        entries += hour_plan["schedule"]
 
     print(f"\nScheduled {len(entries)} job(s). Background maintenance is active.")
     if retired:
@@ -1556,7 +1902,7 @@ def _daemon_status(blueprint: dict) -> int:
         schedule = f"daily at {when[0]:02d}:{when[1]:02d}" if when else "daily"
         print(f"  {entry['job'].name:<16} {'scheduled':<15} {schedule}")
     if not hours_on:
-        print(f"  {'quiet hours':<16} {'off':<15} to turn them on: {_HOURS_ON}")
+        print(f"  {'quiet hours':<16} {'off':<15} to see them and turn each on: mnemos hours")
 
     for entry in scheduler.retired_installed(blueprint, crontab):
         print(
@@ -1576,23 +1922,24 @@ def _read_crontab_safe() -> str:
     return scheduler.read_crontab()
 
 
-def _daemon_uninstall(blueprint: dict, *, write: bool, only_hours: bool = False) -> int:
+def _daemon_uninstall(blueprint: dict, *, write: bool, hour_plan: dict | None = None) -> int:
     """Remove what is scheduled for this agent: everything, or with
-    ``only_hours`` only the quiet hours."""
+    ``hour_plan`` only the quiet hours, through the one way the hours change
+    (``_hours_apply``)."""
     from .setup import scheduler
 
     backend = blueprint["backend"]
     agent_id = blueprint["agent_id"]
     crontab = _read_crontab_safe() if backend == "crontab" else ""
-    targets = list(blueprint["hours"])
-    if not only_hours:
-        targets = [*blueprint["entries"], *targets]
-    found = scheduler.installed(blueprint, targets, crontab)
-    if not only_hours:
+    only_hours = hour_plan is not None
+    if only_hours:
+        found = list(hour_plan["remove"])
+    else:
+        found = scheduler.installed(blueprint, [*blueprint["entries"], *blueprint["hours"]], crontab)
         found += scheduler.retired_installed(blueprint, crontab)
 
-    if only_hours and write:
-        _state.record_hours_choice(agent_id, "no")
+    if only_hours and write and not found:
+        _hours_apply(hour_plan, answered=False)  # nothing to take off; the choice is kept
     if not found:
         if only_hours:
             print("The quiet hours aren't scheduled.")
@@ -1607,12 +1954,18 @@ def _daemon_uninstall(blueprint: dict, *, write: bool, only_hours: bool = False)
         print("\nRe-run with --write to remove them.")
         return 0
 
+    if only_hours:
+        failed = _hours_apply(hour_plan, answered=False)
+        if failed:
+            print(f"Failed to remove the scheduled jobs: {failed}", file=sys.stderr)
+            return 1
+        print(f"Removed {len(found)} scheduled job(s).")
+        return 0
     try:
         if backend in ("launchd", "systemd"):
             _unschedule(backend, found)
         else:
-            names = [entry["job"].name for entry in targets] if only_hours else None
-            merged = scheduler.merge_cron_lines(crontab, [], agent_id, replacing=names)
+            merged = scheduler.merge_cron_lines(crontab, [], agent_id)
             if not scheduler.write_crontab(merged):
                 raise RuntimeError("the crontab could not be written")
     except (OSError, RuntimeError) as exc:
@@ -1620,6 +1973,681 @@ def _daemon_uninstall(blueprint: dict, *, write: bool, only_hours: bool = False)
         return 1
 
     print(f"Removed {len(found)} scheduled job(s).")
+    return 0
+
+
+# ── The quiet hours, one by one ──
+
+# What each hour is called, said to the person.
+HOUR_NAMES = {"mine": "its own hour", "ours": "our hour", "dream": "the dream"}
+_NO_SCHEDULER = (
+    "This system has no scheduler Mnemos can use (launchd, systemd or crontab), so the "
+    "quiet hours can't run here."
+)
+
+
+def _hours_plan(
+    args: argparse.Namespace,
+    turn: dict[str, bool],
+    *,
+    at: dict[str, tuple[int, int]] | None = None,
+    minutes: dict[str, int] | None = None,
+    online: dict[str, bool] | None = None,
+    refresh: bool = False,
+    follow_upkeep: bool = True,
+    runner: str | None = None,
+    codex_model: str | None = None,
+) -> dict:
+    """What turning the hours in ``turn`` on (True) or off (False) would do
+    for this command's scope, doing none of it. Hours not in ``turn`` are
+    left exactly as they are.
+
+    The hours turned on run through ``runner`` with ``codex_model`` (the
+    ones kept for this agent, ``state.hour_runner``, when not given). Codex
+    runs only the dream: an own hour or our hour turned on under it is
+    refused (``_codex_only_dream``).
+
+    An hour's job runs the same mnemos as this agent's upkeep job, when that
+    one is scheduled and its program can run (``scheduler.background_mnemos``),
+    so an hour changed from a session that runs another copy of Mnemos still
+    runs the copy the rest of its jobs run; else the mnemos running this.
+    ``follow_upkeep`` is false only where this same command schedules the
+    upkeep again with the mnemos running it (``daemon install --hours``).
+
+    An hour turned on starts at ``at``'s time for it, else the time it is
+    scheduled at now, else the time remembered for it, else its default. Its
+    job is (re)written only when it was off, its time changes, or
+    ``refresh`` asks for every one turned on (``daemon install --hours``).
+    ``minutes`` and ``online`` are kept for the hours they name; an hour
+    turned on from off is kept offline unless ``online`` says otherwise.
+
+    Returns ``{"error": sentence}`` when no scheduler is here; else the
+    ``blueprint`` at the times used, ``steps`` (one per hour in ``turn``),
+    the entries to ``schedule`` and to ``remove``, ``ready`` (whether the
+    hours' command was found to schedule with), ``after`` (each hour's on or
+    off once done), and ``runner`` and ``codex_model``."""
+    from .setup import scheduler
+
+    at, minutes, online = at or {}, minutes or {}, online or {}
+    backend = scheduler.detect_backend()
+    if backend == "unsupported":
+        return {"error": _NO_SCHEDULER}
+    scope = _cli_scope(args)
+    kept = _state.hour_runner(scope.agent_id)
+    runner = runner or kept["runner"]
+    codex_model = kept["model"] if codex_model is None else codex_model
+    if runner == "codex" and any(turn.get(kind) for kind in _state.ONLINE_KINDS):
+        return {"error": _codex_only_dream(args)}
+    now = _state.hours_now(scope.agent_id)
+    times: dict[str, tuple[int, int]] = {}
+    steps: dict[str, dict] = {}
+    for kind in _state.HOUR_KINDS:
+        if kind not in turn:
+            continue
+        hour = now[kind]
+        step = {"kind": kind, "on": turn[kind], "was": hour}
+        if turn[kind]:
+            used = at.get(kind) or _state.parse_clock(hour["at"]) or _state.DEFAULT_AT[kind]
+            times[kind] = used
+            step["at"] = _state.clock_text(used)
+            step["reschedule"] = refresh or not hour["on"] or step["at"] != hour["at"]
+            step["minutes"] = minutes.get(kind)
+            if kind in _state.ONLINE_KINDS:
+                step["online"] = online.get(kind, None if hour["on"] else False)
+        steps[kind] = step
+
+    blueprint = _blueprint(
+        args, hours=any(step.get("reschedule") for step in steps.values()),
+        mine_at=times.get("mine"), ours_at=times.get("ours"), dream_at=times.get("dream"),
+        backend=backend,
+        jobs_mnemos=scheduler.background_mnemos(scope.agent_id, backend=backend)
+        if follow_upkeep else None,
+        runner=runner, codex_model=codex_model,
+    )
+    crontab = _read_crontab_safe() if backend == "crontab" else ""
+    entries = {entry["job"].name.removeprefix("hour-"): entry for entry in blueprint["hours"]}
+    schedule = [entries[kind] for kind, step in steps.items() if step.get("reschedule")]
+    off = [entries[kind] for kind, step in steps.items() if not step["on"]]
+    remove = scheduler.installed(blueprint, off, crontab)
+    for step in steps.values():
+        step["removes"] = not step["on"] and entries[step["kind"]] in remove
+    after = {kind: steps[kind]["on"] if kind in steps else now[kind]["on"]
+             for kind in _state.HOUR_KINDS}
+    return {
+        "agent_id": scope.agent_id, "blueprint": blueprint, "steps": steps, "schedule": schedule,
+        "remove": remove, "ready": blueprint["hours_ready"], "after": after, "now": now,
+        "runner": runner, "codex_model": blueprint["codex_model"], "scope": scope,
+    }
+
+
+def _hours_apply(plan: dict, *, answered: bool) -> str | None:
+    """Do what ``_hours_plan`` planned: only the named hours' jobs change
+    (their launchd job, their systemd units, their crontab line), and every
+    other job stays as it was. Then keep what was chosen: each hour turned on
+    keeps its time, and those named their length and whether they may go
+    online; ``choice`` is "yes" when any hour is on after. With ``answered``
+    (the person said this themselves), ``answered_at`` too. Returns what went
+    wrong, in words, or None.
+
+    A dream Codex would run is checked with Codex first (``_codex_ready``),
+    unless the plan says it was (``checked``): one it can't run changes
+    nothing."""
+    from .setup import scheduler
+
+    blueprint = plan["blueprint"]
+    backend = blueprint["backend"]
+    agent_id = plan["agent_id"]
+    if plan["schedule"] and not plan["ready"]:
+        return _no_runner(plan.get("runner", "claude-code"))
+    if plan["schedule"] and plan.get("runner") == "codex" and not plan.get("checked"):
+        _model, why = _codex_ready(plan["scope"], plan["codex_model"])
+        if why:
+            return f"Codex can't run the dream yet: {why}"
+    try:
+        if plan["remove"]:
+            _take_hours_off(blueprint, plan["remove"])
+        if plan["schedule"]:
+            _apply_schedule(blueprint, plan["schedule"], [])
+    except (OSError, RuntimeError) as exc:
+        return str(exc)
+    for kind, step in plan["steps"].items():
+        if step["on"]:
+            _state.record_hour(
+                agent_id, kind, at=step["at"], minutes=step["minutes"], online=step.get("online"),
+            )
+    _state.record_hours_choice(agent_id, "yes" if any(plan["after"].values()) else "no")
+    if answered:
+        _state.record_answered(agent_id)
+    return None
+
+
+def _take_hours_off(blueprint: dict, entries: list[dict]) -> None:
+    """Take these hour jobs off this machine's scheduler, and no other job:
+    their launchd job, their systemd units, their crontab line. Raises
+    OSError or RuntimeError when the scheduler won't."""
+    from .setup import scheduler
+
+    backend = blueprint["backend"]
+    if backend in ("launchd", "systemd"):
+        _unschedule(backend, entries)
+        return
+    merged = scheduler.merge_cron_lines(
+        scheduler.read_crontab(), [], blueprint["agent_id"],
+        replacing=[entry["job"].name for entry in entries],
+    )
+    if not scheduler.write_crontab(merged):
+        raise RuntimeError("the crontab could not be written")
+
+
+def _online_word(kind: str, online: bool) -> str:
+    if kind not in _state.ONLINE_KINDS:
+        return "never online"
+    return "online" if online else "offline"
+
+
+def _hour_line(kind: str, hour: dict) -> str:
+    """One hour, in a line: ``its own hour  on   daily at 08:00, up to 60
+    minutes, offline``."""
+    online = _online_word(kind, hour["online"])
+    when = f"daily at {hour['at']}" if hour["on"] else f"would start at {hour['at']}"
+    state = "on" if hour["on"] else "off"
+    return f"{HOUR_NAMES[kind]:<14}{state:<5}{when}, up to {hour['minutes']} minutes, {online}"
+
+
+def _hours_changes(plan: dict) -> list[str]:
+    """What ``plan`` changes, an hour a line."""
+    lines = []
+    for kind, step in plan["steps"].items():
+        name, was = HOUR_NAMES[kind], step["was"]
+        if not step["on"]:
+            lines.append(f"{name}: off" if step["removes"] or was["on"] else f"{name}: already off")
+            continue
+        minutes = step["minutes"] if step["minutes"] is not None else was["minutes"]
+        online = step.get("online")
+        if not was["on"]:
+            lines.append(f"{name}: on, daily at {step['at']}, up to {minutes} minutes, "
+                         f"{_online_word(kind, bool(online))}")
+            continue
+        changed = []
+        if step["at"] != was["at"]:
+            changed.append(f"now at {step['at']} (was {was['at']})")
+        if minutes != was["minutes"]:
+            changed.append(f"now up to {minutes} minutes (was {was['minutes']})")
+        if online is not None and online != was["online"]:
+            changed.append("now online" if online else "now offline")
+        lines.append(f"{name}: " + ("; ".join(changed) if changed else "already on, as it is"))
+    return lines
+
+
+def _for_this_memory(args: argparse.Namespace, *words: str) -> str:
+    """A ``mnemos`` command for this command's memory, as short as it can be:
+    the agent and the store named only where the defaults would reach
+    another."""
+    from .simple_scope import resolve_scope
+
+    scope = _cli_scope(args)
+    parts = ["mnemos"]
+    try:
+        if scope.agent_id != resolve_scope().agent_id:
+            parts += ["--agent-id", scope.agent_id]
+        own = Path(resolve_scope(agent_id=scope.agent_id).db_path).expanduser().resolve()
+        if Path(scope.db_path).expanduser().resolve() != own:
+            parts += ["--db-path", str(Path(scope.db_path).expanduser())]
+    except Exception:
+        parts += ["--agent-id", scope.agent_id, "--db-path", str(Path(scope.db_path).expanduser())]
+    return shlex.join([*parts, *words])
+
+
+def _hours_model(scope) -> dict:
+    """The model the hours run for this memory and who they are, as the
+    runner would decide it now (``life.hour_mind``; with the Codex runner
+    ``life.codex_mind``): ``{"chosen": life.model or "" (Codex's own model
+    with Codex), "engine": ..., "as": ...}``, the last two ``""`` when it
+    can't be told here (no store yet, or the runner can't load on this
+    system)."""
+    runner = _state.hour_runner(scope.agent_id)
+    codex = runner["runner"] == "codex"
+    chosen = runner["model"] if codex else _state.configured_hour_model()
+    engine = identity = ""
+    try:
+        from . import life
+
+        path = Path(scope.db_path).expanduser()
+        named = {"agent_id": scope.agent_id, "person_id": scope.person_id,
+                 "project_scope": scope.project_scope}
+        if path.exists() and codex:
+            engine, identity, _why = life.codex_mind(path, named)
+        elif path.exists():
+            engine, identity = life.hour_mind(path, named)
+    except Exception:
+        engine = identity = ""
+    return {"chosen": chosen, "engine": engine, "as": identity}
+
+
+def _hours_report(args: argparse.Namespace) -> dict:
+    """The quiet hours as they are now, for ``mnemos hours``. ``hours_via``
+    is the host of the endpoint they reach their model through, or ``""``
+    on the person's Claude plan (``state.hours_via``)."""
+    from .setup import scheduler
+
+    scope = _cli_scope(args)
+    return {
+        "agent_id": scope.agent_id,
+        "scheduler": scheduler.detect_backend(),
+        "claude": scheduler.find_claude(),
+        "codex": scheduler.find_codex(),
+        "runner": _state.hour_runner(scope.agent_id)["runner"],
+        "hours": _state.hours_now(scope.agent_id),
+        "choice": _state.hours_choice(scope.agent_id),
+        "answered_at": _state.answered_at(scope.agent_id),
+        "model": _hours_model(scope),
+        "hours_via": _state.hours_via(),
+    }
+
+
+def _hours_model_line(args: argparse.Namespace, model: dict, runner: str = "claude-code") -> str:
+    """The model the hours run, in a line, with how to change it."""
+    engine, identity, chosen = model.get("engine"), model.get("as"), model.get("chosen")
+    if runner == "codex":
+        who = (engine or chosen or "none yet: its memory's own model is Claude's, or there is none") + (
+            f", as {identity}" if identity and identity != engine else "")
+        how = _for_this_memory(args, "hours", "runner", "codex", "--model", "<model-id>", "--write")
+        return f"Codex's model: {who}" + ("; you chose it" if chosen else "") + f" (to choose another: {how})"
+    who = (engine or chosen or "its memory's own, decided as each hour starts") + (
+        f", as {identity}" if identity and identity != engine else "")
+    if chosen:
+        back = _for_this_memory(args, "hours", "model", "auto", "--write")
+        return f"Model: {who}; you chose it (back to its memory's own: {back})"
+    choose = _for_this_memory(args, "hours", "model", "<model-id>", "--write")
+    return f"Model: {who}; to choose another: {choose}"
+
+
+def _hours_print(args: argparse.Namespace, report: dict) -> None:
+    print(f"Quiet hours for {report['agent_id']}:")
+    for kind in _state.HOUR_KINDS:
+        print(f"  {_hour_line(kind, report['hours'][kind])}")
+    print()
+    codex = report.get("runner") == "codex"
+    if codex:
+        print("They run through Codex, which runs only the dream (to run all three through "
+              f"Claude Code: {_for_this_memory(args, 'hours', 'runner', 'claude-code', '--write')}).")
+    if report.get("model"):
+        print(_hours_model_line(args, report["model"], report.get("runner", "claude-code")))
+    cost = CODEX_DREAM if codex else _state.hours_cost(report.get("hours_via", ""))
+    print(cost[0].upper() + cost[1:] + ".")
+    if report["scheduler"] == "unsupported":
+        print(_NO_SCHEDULER)
+        return
+    if codex and not report.get("codex"):
+        print(f"The dream can't be turned on yet: {_NO_CODEX}.")
+    elif not codex and not report["claude"]:
+        print(f"None can be turned on yet: {_NO_CLAUDE}.")
+    print("To change them: the Settings on the agent's page (mnemos log), or")
+    examples = [
+        (_for_this_memory(args, *words), what) for words, what in ((
+            (("hours", "on", "dream", "--at", "04:00", "--write"), "turns it on, at a time you choose"),
+            (("hours", "on", "dream", "--minutes", "15", "--write"), "gives it up to 15 minutes"),
+            (("hours", "off", "dream", "--write"), "turns it off"),
+        ) if codex else (
+            (("hours", "on", "mine", "--at", "09:00", "--write"), "turns one on, at a time you choose"),
+            (("hours", "on", "ours", "--minutes", "20", "--write"), "gives one up to 20 minutes"),
+            (("hours", "on", "mine", "--online", "--write"), "lets one go online (never the dream)"),
+            (("hours", "off", "dream", "--write"), "turns one off"),
+        ))
+    ]
+    width = max(len(command) for command, _ in examples) + 3
+    for command, what in examples:
+        print(f"  {command:<{width}}{what}")
+    print("  Without --write, nothing changes." if codex
+          else "  An hour is mine, ours, dream or all. Without --write, nothing changes.")
+
+
+def _refuse(sentence: str) -> int:
+    print(sentence, file=sys.stderr)
+    return 1
+
+
+def _named_hours(words: list[str]) -> tuple[list[str], str | None]:
+    """The hours named, in their own order, or the one sentence that says
+    why they can't be."""
+    if not words:
+        return [], "Name an hour: mine, ours, dream or all."
+    named: set[str] = set()
+    for word in words:
+        word = word.strip().lower()
+        if word == "all":
+            named.update(_state.HOUR_KINDS)
+        elif word in _state.HOUR_KINDS:
+            named.add(word)
+        else:
+            return [], f"There's no hour called {word!r}: they're mine, ours and dream (or all)."
+    return [kind for kind in _state.HOUR_KINDS if kind in named], None
+
+
+_IN_HERMES = "Hermes runs these as its own scheduled jobs. To change them, ask the agent in Hermes."
+
+
+def _hermes_home_for(args: argparse.Namespace) -> Path | None:
+    """The Hermes home whose agent this command's memory is, when it is one
+    (``hermes.scope.hermes_home_for_store``) and Claude Code doesn't wake it
+    too: then its quiet hours are Hermes's own jobs, not this machine's
+    scheduler's. None otherwise, or when it can't be told."""
+    try:
+        from .integrations.hermes.scope import hermes_home_for_store
+
+        db_path = _cli_scope(args).db_path
+        home = hermes_home_for_store(db_path)
+        if home is None or _state.wake_hook(str(db_path)):
+            return None
+        return home
+    except Exception:
+        return None
+
+
+def _hours_in_hermes(args: argparse.Namespace, home: Path) -> int:
+    """The hours of an agent that lives in Hermes, as Hermes has them
+    (``scheduled_in_hermes``, for that agent's own home), only to read."""
+    from .integrations.hermes.hours import scheduled_in_hermes
+    from .integrations.hermes.scope import running_for_home
+
+    agent_id = _cli_scope(args).agent_id
+    try:
+        with running_for_home(home):
+            jobs = scheduled_in_hermes()
+    except Exception:
+        jobs = None
+    if getattr(args, "json", False):
+        print(json.dumps({"agent_id": agent_id, "where": "hermes", "hermes_home": str(home),
+                          "hours": jobs}, indent=2))
+        return 0
+    print(f"Quiet hours for {agent_id}, as Hermes has them ({home}):")
+    for kind in _state.HOUR_KINDS:
+        if jobs is None:
+            said = "can't tell: Hermes's scheduled jobs can't be read"
+        elif jobs.get(kind) is None:
+            said = "off  (no job for it)"
+        else:
+            job = jobs[kind]
+            at = str(job.get("at") or "")
+            when = f"daily at {at}" if _state.parse_clock(at) else f"on the schedule {at}"
+            # As the job is: a job made in a terminal runs with the tools Hermes
+            # gives every scheduled job, the web among them, a dream's too.
+            said = f"{'on' if job.get('on') else 'off':<5}{when}, "
+            said += "online" if job.get("online") else "offline"
+            if not job.get("limited"):
+                said += ", not limited to its memory"
+            if not job.get("on"):
+                said += " (its job is paused)"
+        print(f"  {HOUR_NAMES[kind]:<14}{said}")
+    print()
+    print(_IN_HERMES)
+    return 0
+
+
+def _cmd_hours(args: argparse.Namespace) -> int:
+    """``mnemos hours``: each quiet hour as it is, and ``on``, ``off`` and
+    ``keep`` to change them one by one. Without ``--write`` they say what
+    would change and change nothing."""
+    command = getattr(args, "hours_command", None)
+    hermes = _hermes_home_for(args)
+    if hermes is not None:
+        if command is not None:
+            return _refuse(_IN_HERMES)
+        return _hours_in_hermes(args, hermes)
+    if command is None:
+        report = _hours_report(args)
+        if getattr(args, "json", False):
+            print(json.dumps(report, indent=2))
+        else:
+            _hours_print(args, report)
+        return 0
+    write = bool(getattr(args, "write", False))
+    if command == "keep":
+        return _hours_keep(args, write=write)
+    if command == "model":
+        return _hours_set_model(args, write=write)
+    if command == "runner":
+        return _hours_set_runner(args, write=write)
+
+    kinds, wrong = _named_hours(list(getattr(args, "hour", []) or []))
+    if wrong:
+        return _refuse(wrong)
+    at: dict[str, tuple[int, int]] = {}
+    minutes: dict[str, int] = {}
+    online: dict[str, bool] = {}
+    notes: list[str] = []
+    if command == "on" and _state.hour_runner(_cli_scope(args).agent_id)["runner"] == "codex":
+        # Codex runs only the dream: "all" is the dream, and naming another
+        # hour is refused, with what to do instead.
+        if any(word.strip().lower() == "all" for word in args.hour):
+            if kinds != ["dream"]:
+                notes.append("Codex runs only the dream, so only the dream is turned on; its own "
+                             "hour and our hour stay as they are.")
+            kinds = ["dream"]
+        elif any(kind != "dream" for kind in kinds):
+            return _refuse(_codex_only_dream(args))
+    if command == "on":
+        if args.at is not None:
+            if len(kinds) != 1 or any(word.strip().lower() == "all" for word in args.hour):
+                return _refuse(
+                    "--at sets one hour's time, so name just one: "
+                    "mnemos hours on mine --at 09:00 --write."
+                )
+            when = _state.parse_clock(args.at)
+            if when is None:
+                return _refuse(f"{args.at!r} isn't a time like 08:00 or 19:30.")
+            at[kinds[0]] = when
+        if args.minutes is not None:
+            low, high = _state.MINUTES_RANGE
+            text = str(args.minutes).strip()
+            if not text.isdigit() or not low <= int(text) <= high:
+                return _refuse(f"--minutes is a whole number from {low} to {high}.")
+            minutes = {kind: int(text) for kind in kinds}
+        if args.online is not None:
+            can = [kind for kind in kinds if kind in _state.ONLINE_KINDS]
+            if args.online and not can:
+                return _refuse("A dream never goes online.")
+            if args.online and "dream" in kinds:
+                notes.append("The dream stays offline: a dream never goes online.")
+            online = {kind: bool(args.online) for kind in can}
+
+    plan = _hours_plan(
+        args, {kind: command == "on" for kind in kinds}, at=at, minutes=minutes, online=online,
+    )
+    if "error" in plan:
+        return _refuse(plan["error"])
+    if plan["schedule"] and not plan["ready"]:
+        return _refuse(f"No hour can be turned on here: {_no_runner(plan['runner'])}.")
+
+    changes = _hours_changes(plan)
+    if not write:
+        print("This would change:" if changes else "Nothing would change.")
+        for line in changes:
+            print(f"  {line}")
+        for note in notes:
+            print(note)
+        print("This is a preview: nothing has changed. To do it, add --write.")
+        return 0
+    failed = _hours_apply(plan, answered=True)
+    if failed:
+        return _refuse(f"The quiet hours couldn't be changed: {failed}.")
+    print("Done:")
+    for line in changes:
+        print(f"  {line}")
+    for note in notes:
+        print(note)
+    print()
+    _hours_print(args, _hours_report(args))
+    return 0
+
+
+def _hours_set_model(args: argparse.Namespace, *, write: bool) -> int:
+    """``mnemos hours model <model-id>|auto``: the model the quiet hours run,
+    for every agent on this machine (``life.model`` in Mnemos's config), or
+    with ``auto`` none chosen, so each hour runs its memory's own. Without
+    ``--write`` it says what would change."""
+    from .authorship import clean_model_id
+
+    wanted = (args.model or "").strip()
+    if wanted.lower() == "auto":
+        wanted = ""
+    elif clean_model_id(wanted) != wanted:
+        return _refuse(f"{args.model!r} isn't a model id (one like claude-opus-5-5 or "
+                       "deepseek-v4.1-flash), or auto.")
+    was = _state.configured_hour_model()
+    said = wanted or "auto (each hour runs its memory's own model)"
+    if wanted == was:
+        print(f"Nothing would change: the hours' model is already {said}.")
+        return 0
+    change = f"the hours' model, for every agent on this machine: {said} (was {was or 'auto'})"
+    if not write:
+        print("This would change:")
+        print(f"  {change}")
+        print("This is a preview: nothing has changed. To do it, add --write.")
+        return 0
+    try:
+        _state.set_configured_hour_model(wanted)
+    except (OSError, ValueError) as exc:
+        return _refuse(f"The hours' model couldn't be changed: {exc}.")
+    print("Done:")
+    print(f"  {change}")
+    if wanted and not _state.is_claude(wanted) and not _state.hours_via():
+        print("  It isn't a Claude model, and your Claude Code has no endpoint set for it: point "
+              "Claude Code at the model's endpoint (ANTHROPIC_BASE_URL and its key, in the env "
+              "of ~/.claude/settings.json), as SETUP.md's \"Quiet hours with any model\" says.")
+    return 0
+
+
+RUNNER_NAMES = {"claude-code": "Claude Code", "codex": "Codex"}
+
+
+def _hours_set_runner(args: argparse.Namespace, *, write: bool) -> int:
+    """``mnemos hours runner claude-code|codex [--model ID]``: who runs this
+    agent's hours. Claude Code runs all three; Codex runs only the dream, on
+    the person's Codex account, with ``--model`` (or ``auto``: its memory's
+    own, when that isn't Claude). Without ``--write`` it says what would
+    change.
+
+    Switching to Codex turns its own hour and our hour off when they're on;
+    a dream that's on is scheduled again to run through the new runner.
+    Switching turns nothing on. Before anything is written, the new runner
+    is checked: for Codex, Codex itself is asked (``_codex_ready``); a
+    change it can't run changes nothing. The choice is kept in the agent's
+    ``choice.json`` (``state.record_hour_runner``), and turning the hours off
+    keeps it."""
+    from .authorship import clean_model_id
+    from .setup import harnesses, scheduler
+
+    harness = harnesses.get(args.runner or "")
+    runner = harness.key if harness is not None else (args.runner or "").strip().lower()
+    if runner not in _state.RUNNERS:
+        return _refuse(f"The hours run through claude-code (all three) or codex (the dream only), "
+                       f"not {args.runner!r}.")
+    wanted = args.model
+    if wanted is not None:
+        wanted = wanted.strip()
+        if runner != "codex":
+            return _refuse("--model chooses Codex's model. The model Claude Code runs the hours "
+                           f"with is chosen with {_for_this_memory(args, 'hours', 'model', '<model-id>', '--write')}.")
+        if wanted.lower() == "auto":
+            wanted = ""
+        elif clean_model_id(wanted) != wanted or not wanted:
+            return _refuse(f"{args.model!r} isn't a model id (one like gpt-5.5), or auto.")
+    if scheduler.detect_backend() == "unsupported":
+        # As `mnemos hours on` says it: nothing here can run them.
+        return _refuse(_NO_SCHEDULER)
+    scope = _cli_scope(args)
+    kept = _state.hour_runner(scope.agent_id)
+    codex_model = (kept["model"] if wanted is None else wanted) if runner == "codex" else None
+    if runner == kept["runner"] and (runner != "codex" or codex_model == kept["model"]):
+        said = RUNNER_NAMES[runner] + (f", with {codex_model}" if codex_model else "")
+        print(f"Nothing would change: this agent's hours already run through {said}.")
+        return 0
+
+    now = _state.hours_now(scope.agent_id)
+    turn = {kind: False for kind in _state.ONLINE_KINDS if runner == "codex" and now[kind]["on"]}
+    if now["dream"]["on"]:
+        turn["dream"] = True
+    plan = None
+    if turn:
+        plan = _hours_plan(args, turn, refresh=True, runner=runner,
+                           codex_model=codex_model if runner == "codex" else None)
+        if "error" in plan:
+            return _refuse(plan["error"])
+        if plan["schedule"] and not plan["ready"]:
+            return _refuse(f"The dream can't run through {RUNNER_NAMES[runner]} here: "
+                           f"{_no_runner(runner)}.")
+
+    changes = [f"who runs this agent's hours: {RUNNER_NAMES[runner]}"
+               + (", the dream only" if runner == "codex" else ", all three")
+               + f" (was {RUNNER_NAMES[kept['runner']]})" if runner != kept["runner"] else ""]
+    problem = ""
+    if runner == "codex":
+        model, problem = _codex_ready(scope, codex_model or "")
+        if model:
+            changes.append(f"Codex's model: {model}" + (
+                " (you chose it)" if codex_model else " (its memory's own)"))
+    for kind, step in (plan["steps"] if plan else {}).items():
+        if not step["on"]:
+            changes.append(f"{HOUR_NAMES[kind]}: off (Codex runs only the dream)")
+        else:
+            changes.append(f"{HOUR_NAMES[kind]}: stays on at {step['at']}, now through "
+                           f"{RUNNER_NAMES[runner]}")
+    changes = [line for line in changes if line]
+    cost = CODEX_DREAM if runner == "codex" else _state.hours_cost(_state.hours_via())
+    if problem:
+        return _refuse(f"The hours can't be switched to Codex yet: {problem}")
+    if not write:
+        print("This would change:")
+        for line in changes:
+            print(f"  {line}")
+        print(cost[0].upper() + cost[1:] + ".")
+        if not now["dream"]["on"]:
+            print("It turns no hour on: to turn the dream on, "
+                  f"{_for_this_memory(args, 'hours', 'on', 'dream', '--write')}.")
+        print("This is a preview: nothing has changed. To do it, add --write.")
+        return 0
+    if plan is not None:
+        plan["checked"] = True
+        failed = _hours_apply(plan, answered=False)
+        if failed:
+            return _refuse(f"The hours couldn't be switched: {failed}.")
+    if not _state.record_hour_runner(scope.agent_id, runner,
+                                     codex_model if runner == "codex" else None):
+        return _refuse("The hours' runner couldn't be kept: "
+                       f"{_state.hours_dir(scope.agent_id) / _state.CHOICE_FILE} can't be written.")
+    print("Done:")
+    for line in changes:
+        print(f"  {line}")
+    print(cost[0].upper() + cost[1:] + ".")
+    return 0
+
+
+def _hours_keep(args: argparse.Namespace, *, write: bool) -> int:
+    """``mnemos hours keep``: the person heard about their hours and keeps
+    them as they are. Nothing is scheduled or taken off; with ``--write`` it
+    is kept that they answered, and each hour that's on keeps its time and
+    whether it may go online as they are now."""
+    report = _hours_report(args)
+    if not write:
+        print("This would keep the quiet hours as they are, and note that you've heard about "
+              "them. To do it, add --write.")
+        print()
+        _hours_print(args, report)
+        return 0
+    agent_id = report["agent_id"]
+    for kind, hour in report["hours"].items():
+        if hour["on"]:
+            _state.record_hour(
+                agent_id, kind, at=hour["at"],
+                online=hour["online"] if kind in _state.ONLINE_KINDS else None,
+            )
+    on = any(hour["on"] for hour in report["hours"].values())
+    _state.record_hours_choice(agent_id, "yes" if on else "no")
+    _state.record_answered(agent_id)
+    print("Kept as they are.")
+    print()
+    _hours_print(args, report)
     return 0
 
 
@@ -1632,15 +2660,15 @@ def _can_ask() -> bool:
         return False
 
 
-def _background_setup(args: argparse.Namespace, *, ask_hours: bool) -> int:
+def _background_setup(args: argparse.Namespace, *, say_hours: bool) -> int:
     """Setup's part between sessions, once its hooks or client config are
     written: upkeep, scheduled unless ``--no-upkeep``, and for a Claude client
-    the quiet hours, asked about once at a terminal, yes by default, and
-    never scheduled without one. Returns 1 when something it set out to
-    schedule could not be."""
+    one true line about the quiet hours (``_quiet_hours_setup``), which setup
+    never turns on. Returns 1 when something it set out to schedule could not
+    be."""
     from .setup import scheduler
 
-    blueprint = _blueprint(args, hours=ask_hours)
+    blueprint = _blueprint(args, hours=say_hours)
     backend = blueprint["backend"]
     print()
     if backend == "unsupported":
@@ -1674,8 +2702,8 @@ def _background_setup(args: argparse.Namespace, *, ask_hours: bool) -> int:
             failed = True
         else:
             _say_upkeep(blueprint)
-    if ask_hours:
-        failed = _quiet_hours_setup(blueprint, _cli_scope(args)) or failed
+    if say_hours:
+        _quiet_hours_setup(blueprint, args)
     return 1 if failed else 0
 
 
@@ -1711,69 +2739,55 @@ def _say_upkeep(blueprint: dict) -> None:
     print("  Turn it off: mnemos daemon uninstall --write")
 
 
-def _quiet_hours_setup(blueprint: dict, scope) -> bool:
-    """Setup's one question about the quiet hours, yes by default, and what
-    the answer does; the answer is kept (``state.record_hours_choice``), so
-    the first session doesn't ask again. Without a terminal nothing is asked
-    or scheduled: the question goes to whoever ran setup (an agent, mostly),
-    with the command for each answer, and unanswered the agent asks in its
-    first session. Without a claude command they can't be scheduled, and that
-    is said. Returns whether scheduling them failed."""
-    from .setup import scheduler
+def _hours_on_words(hours: dict[str, dict]) -> str:
+    """The hours that are on, in words: "its own hour at 08:00 and the dream
+    at 03:30"."""
+    on = [f"{HOUR_NAMES[kind]} at {hours[kind]['at']}" for kind in _state.HOUR_KINDS
+          if hours[kind]["on"]]
+    return on[0] if len(on) == 1 else ", ".join(on[:-1]) + " and " + on[-1]
+
+
+def _quiet_hours_setup(blueprint: dict, args: argparse.Namespace) -> None:
+    """Setup's one line about the quiet hours. Setup asks nothing about them
+    and turns none on. Where the agent walks its person through them
+    (``hours_walked_through``: Claude Code), it says the agent will, in its
+    next session; elsewhere (Claude Desktop) it says where to see and choose
+    them. Hours already on are said, and stay as they are; so does a no the
+    person gave."""
+    from .simple_runtime import hours_walked_through
 
     agent_id = blueprint["agent_id"]
-    crontab = _read_crontab_safe() if blueprint["backend"] == "crontab" else ""
-    if scheduler.installed(blueprint, blueprint["hours"], crontab):
-        print(f"Quiet hours: on. Turn them off: {_HOURS_OFF}")
-        return False
+    see = _for_this_memory(args, "hours")
+    hours = _state.hours_now(agent_id)
+    if any(hour["on"] for hour in hours.values()):
+        print(f"Quiet hours: on: {_hours_on_words(hours)}. To see or change them: {see}")
+        return
     if not blueprint["hours_ready"]:
-        print(f"Quiet hours: off, because {_NO_CLAUDE}. Once it's there: {_HOURS_ON}")
-        return False
-    if not _can_ask():
-        if _state.hours_choice(agent_id) == "no":
-            print(f"Quiet hours: off, as chosen. To turn them on: {_HOURS_ON}")
-            return False
-        print(f"Quiet hours: no one has been asked yet. They give the agent {QUIET_HOURS}.")
+        print(f"Quiet hours: off, because {_no_runner(blueprint.get('runner', 'claude-code'))}. "
+              f"Once it's there: {see}")
+        return
+    if _state.hours_choice(agent_id) == "no":
+        print(f"Quiet hours: off, as chosen. To see or change them: {see}")
+        return
+    # The client this setup is for: `hooks install <client>`, or `mcp install
+    # claude`, which is Claude Desktop's.
+    client = {"claude": "claude-desktop"}.get(getattr(args, "client", "") or "", getattr(args, "client", ""))
+    if not hours_walked_through(client):
         print(
-            "  If you're an agent setting Mnemos up for someone, tell them now, in plain "
-            "words; yes is the default: they're on unless they say no. Then run the "
-            "one that matches:"
+            "Quiet hours: off. They're the agent's own time between sessions; to see them "
+            f"or choose them: the Settings on the agent's page, or {see}"
         )
-        for answer, command in (("yes", "install"), ("no", "uninstall")):
-            line = _state.command_line(
-                scope.agent_id, scope.db_path, "daemon", command, "--hours", "--write",
-                mnemos=_mnemos_command(),
-            )
-            print(f"    {answer}: {line}")
-        print("  If no one answers here, the agent asks in its first session in Claude Code.")
-        return False
-    try:
-        answer = input(QUIET_HOURS_QUESTION).strip().lower()
-    except (EOFError, KeyboardInterrupt):
-        # Leaving the question isn't an answer: nothing is kept.
-        print()
-        print(f"Quiet hours: off. To turn them on later: {_HOURS_ON}")
-        return False
-    if answer and not answer.startswith("y"):
-        _state.record_hours_choice(agent_id, "no")
-        print(f"Quiet hours: off. To turn them on later: {_HOURS_ON}")
-        return False
-    try:
-        _apply_schedule(blueprint, blueprint["hours"], [])
-    except (OSError, RuntimeError) as exc:
-        print(f"Quiet hours: not scheduled ({exc}). To try again: {_HOURS_ON}")
-        return True
-    _state.record_hours_choice(agent_id, "yes")
-    mine, ours, dream = (entry["job"].daily_at for entry in blueprint["hours"])
+        return
     print(
-        f"Quiet hours are on: the agent's own hour daily at {mine[0]:02d}:{mine[1]:02d}, "
-        f"the day's work at {ours[0]:02d}:{ours[1]:02d} (skipped on a day with no work), "
-        f"and its dream at {dream[0]:02d}:{dream[1]:02d} (skipped when nothing waits)."
+        "Quiet hours: off. They're the agent's own time between sessions; in its next "
+        "session it will tell you about them and set up only the ones you want. "
+        f"To see them now: {see}"
     )
-    print("  Other times: mnemos daemon install --hours --mine-at HH:MM --ours-at HH:MM "
-          "--dream-at HH:MM --write")
-    print(f"  Turn them off: {_HOURS_OFF}")
-    return False
+    if not _can_ask():
+        print(
+            "  If you're an agent setting Mnemos up for someone: don't turn them on now. "
+            "Your next session with this memory walks them through each one."
+        )
 
 
 def _launchctl(action: str, plist: Path, *, allow_missing: bool = False) -> None:
@@ -1809,14 +2823,13 @@ def _systemctl(*args: str) -> None:
         raise RuntimeError(result.stderr.strip() or f"systemctl {' '.join(args)} failed")
 
 
-def _codex_hooks_path() -> Path:
-    return Path.home() / ".codex" / "hooks.json"
-
-
 # Claude Code's own timeout for the prompt hook, in seconds. The hook stops
 # itself well before this (``cue.HOOK_SECONDS``); a prompt waits on its hooks,
 # so this only bounds a hook that could not stop itself.
 PROMPT_HOOK_TIMEOUT = 2
+# Claude Code's timeout for the keep reminder, in seconds. The hook stops
+# itself at ``stop.STOP_HARD_SECONDS``.
+STOP_HOOK_TIMEOUT = 5
 
 
 def _cmd_hooks(args: argparse.Namespace) -> int:
@@ -1828,12 +2841,12 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
 
     This is the last step of setup for these agents, so with ``--write`` it
     also schedules upkeep between sessions (``--no-upkeep`` leaves it out) and,
-    for Claude Code, asks once about the quiet hours (``_background_setup``).
+    for Claude Code, says whether the quiet hours are on (``_background_setup``).
     ``mnemos connect`` does this and the rest of an agent's setup."""
     if getattr(args, "hooks_command", None) != "install":
         print(
             "Usage: mnemos hooks install [claude-code|codex|gemini] [--no-prompt] "
-            "[--no-upkeep] [--write]",
+            "[--no-stop] [--no-upkeep] [--write]",
             file=sys.stderr,
         )
         return 1
@@ -1844,6 +2857,7 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
     claude_code = args.client == "claude-code"
     gemini = args.client == "gemini"
     prompt = bool(harness and harness.cue_event) and not getattr(args, "no_prompt", False)
+    keep = bool(harness and harness.stop_event) and not getattr(args, "no_stop", False)
 
     scope_flags: list[str] = []
     for flag, value in (
@@ -1857,7 +2871,8 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
     ):
         if value:
             scope_flags.extend([flag, value])
-    command_parts = [_mnemos_command(), "hook", "session-start", *scope_flags]
+    origin_flags = ["--codex-origin"] if args.client == "codex" else []
+    command_parts = [_mnemos_command(), "hook", "session-start", *origin_flags, *scope_flags]
 
     # Gemini CLI counts hook timeouts in milliseconds; the others in seconds.
     unit = 1000 if gemini else 1
@@ -1893,12 +2908,21 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
             # `hook prompt` itself always exits 0; the guard covers a Mnemos
             # that cannot run it at all (rolled back to a version without
             # it, or moved), which argparse would answer with a 2.
-            "command": shlex.join([_mnemos_command(), "hook", "prompt", *scope_flags]) + " || true",
+            "command": shlex.join([_mnemos_command(), "hook", "prompt", *origin_flags, *scope_flags]) + " || true",
             "timeout": PROMPT_HOOK_TIMEOUT * unit,
         }
         if gemini:
             cue_handler["name"] = "mnemos-cue"
         installing[cue_event] = {"hooks": [cue_handler]}
+    stop_event = harness.stop_event if harness else None
+    if keep and stop_event:
+        installing[stop_event] = {"hooks": [{
+            "type": "command",
+            # `hook stop` always exits 0; the guard covers a Mnemos that can't
+            # run it at all, whose argparse 2 would keep the agent from stopping.
+            "command": shlex.join([_mnemos_command(), "hook", "stop", *scope_flags]) + " || true",
+            "timeout": STOP_HOOK_TIMEOUT,
+        }]}
 
     default_path = _connect.hooks_path(harness) if harness else _claude_code_settings_path()
     path = Path(args.settings).expanduser() if args.settings else default_path
@@ -1913,7 +2937,7 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         if not getattr(args, "no_upkeep", False):
             between.append("schedules upkeep between sessions (mnemos daemon install shows it)")
         if claude_code:
-            between.append("asks once about quiet hours")
+            between.append("says whether the quiet hours are on (it turns none on)")
         if between:
             print(f"With --write it also {' and '.join(between)}.")
         return 0
@@ -1950,7 +2974,9 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
 
     actions: dict[str, str] = {}
     for event, item in installing.items():
-        subcommand = "session-start" if event == wake_event else "prompt"
+        subcommand = (
+            "session-start" if event == wake_event else "stop" if event == stop_event else "prompt"
+        )
         listed = hooks[event]
         existing = [e for e in listed if _is_mnemos_hook(e, subcommand)]
         for stale in existing:
@@ -1966,6 +2992,14 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         for cue_hook in cues:
             listed.remove(cue_hook)
         dropped = bool(cues)
+    # The keep reminder left out: the same, for the one an earlier install added.
+    dropped_keep = False
+    if harness and harness.stop_event and not keep and isinstance(hooks.get(harness.stop_event), list):
+        listed = hooks[harness.stop_event]
+        stops = [e for e in listed if _is_mnemos_hook(e, "stop")]
+        for stop_hook in stops:
+            listed.remove(stop_hook)
+        dropped_keep = bool(stops)
 
     atomic_write_text(
         path, json.dumps(settings, indent=2) + "\n", backup_existing=True
@@ -1976,6 +3010,8 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         print(f"  Command: {item['hooks'][0]['command']}")
     if dropped:
         print(f"Removed the Mnemos {cue_event} hook (the cue) from {path}")
+    if dropped_keep:
+        print(f"Removed the Mnemos {harness.stop_event} hook (the keep reminder) from {path}")
     cue_words = (
         "Each message then brings up to three memories that may bear on "
         "it, found by meaning once the session's Mnemos server has its "
@@ -2011,9 +3047,16 @@ def _cmd_hooks(args: argparse.Namespace) -> int:
         if prompt:
             print(cue_words)
             print(off)
+        if keep:
+            print(
+                "The hooks only bring memory in: nothing is kept unless the agent keeps it. So "
+                "once a session that did real work and kept nothing, the Stop hook asks it, "
+                "once, whether something is worth keeping."
+            )
+            print(f"  Turn it off: mnemos hooks install {args.client} --no-stop --write")
     if getattr(args, "no_upkeep", False) and not claude_code:
         return 0
-    return _background_setup(args, ask_hours=claude_code)
+    return _background_setup(args, say_hours=claude_code)
 
 
 def _cli_scope(args: argparse.Namespace):
@@ -2447,10 +3490,11 @@ def _cmd_interface(args: argparse.Namespace) -> int:
     (``interface.person.serve``)."""
     from .interface.person import serve
 
-    return serve(**{
-        key: getattr(args, key, None)
-        for key in ("db_path", "agent_id", "person_id", "project_scope")
-    })
+    return serve(
+        as_person=bool(getattr(args, "as_person", False)),
+        strict_scope=bool(getattr(args, "strict_scope", False)),
+        **{key: getattr(args, key, None) for key in ("db_path", "agent_id", "person_id", "project_scope")},
+    )
 
 
 def _cmd_consolidate(args: argparse.Namespace) -> int:
@@ -2821,7 +3865,7 @@ def _cmd_life(args: argparse.Namespace) -> int:
     record = life.run_hour(
         args.hour, **scope_args, dry_run=args.dry_run, config_dir=args.config_dir,
         store_copy=args.store_copy, max_minutes=args.max_minutes, max_tokens=args.max_tokens,
-        handoff=args.handoff, runner=args.runner,
+        handoff=args.handoff, runner=args.runner, model=getattr(args, "model", None),
     )
     if record.get("status") == "failed" and (args.dry_run or not record.get("id")):
         print(record["reason"], file=sys.stderr)
@@ -2853,6 +3897,20 @@ def _journal_runtime(args: argparse.Namespace, *, read_only: bool):
     )
 
 
+def _nothing_read(said: str, runtime) -> str:
+    """What `mnemos journal` and `mnemos notes` say when they found nothing,
+    with whose memory they read and where: an empty answer from another
+    agent's store, or from one that isn't there, read exactly like an empty
+    journal (``journal_entries`` returns nothing for a file that's absent)."""
+    agent, db = runtime.scope.agent_id, runtime.db_path
+    if not Path(db).expanduser().exists():
+        return (
+            f"{said}: there's no memory at {db} for the agent {agent}. If the agent "
+            "keeps its memory elsewhere, name it with --agent-id or --db-path."
+        )
+    return f"{said} (the agent {agent}, in {db})."
+
+
 def _utc_minute(created_at: str) -> str:
     """``2026-10-02T04:12:33+00:00`` as ``2026-10-02 04:12 UTC``."""
     return f"{(created_at or '')[:16].replace('T', ' ')} UTC"
@@ -2875,7 +3933,7 @@ def _cmd_journal(args: argparse.Namespace) -> int:
         print(json.dumps(entries, indent=2, ensure_ascii=False))
         return 0
     if not entries:
-        print("The journal is empty.")
+        print(_nothing_read("The journal is empty", runtime))
         return 0
     for index, entry in enumerate(entries):
         if index:
@@ -2910,7 +3968,7 @@ def _cmd_notes(args: argparse.Namespace) -> int:
         print(json.dumps(notes, indent=2, ensure_ascii=False))
         return 0
     if not notes:
-        print("No unread notes." if args.unread else "No notes yet.")
+        print(_nothing_read("No unread notes" if args.unread else "No notes yet", runtime))
         return 0
     for index, note in enumerate(notes):
         if index:
@@ -3958,10 +5016,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     try:
         print("Mnemos Doctor")
         print("-" * 40)
-        print(f"Agent:       {runtime.scope.agent_id}")
-        print(f"Person:      {runtime.scope.person_id}")
-        print(f"Project:     {runtime.scope.project_scope}")
-        print(f"Database:    {runtime.db_path}")
+        _print_scope_status(runtime, getattr(args, "agent_id", None))
         print(f"MCP SDK:      {'yes' if _mcp_available() else 'no'}")
 
         # A diagnostic must not create the thing it inspects: on a fresh or
@@ -4121,6 +5176,52 @@ def _print_meaning_status() -> None:
     print(f"Meaning:      {lines[0]}")
     for line in lines[1:]:
         print(f"              {line}")
+
+
+def _print_scope_status(runtime, agent_id: str | None) -> None:
+    """Doctor's first lines: whose memory, and where, and whether the agent id
+    is only the default and the config was read at all. An agent id nobody set
+    reads exactly like one somebody chose, and a config that can't be read
+    used to be dropped without a word, with everything in it ignored."""
+    from .simple_scope import agent_id_source, config_path, config_problem
+
+    try:
+        source = agent_id_source(agent_id)
+    except Exception:
+        source = ""
+    agent = runtime.scope.agent_id
+    if source == "default":
+        agent += " (the default: no agent id was set with --agent-id, MNEMOS_AGENT_ID or the config)"
+    print(f"Agent:       {agent}")
+    if source == "default":
+        others = _other_memories(runtime.db_path)
+        if others:
+            print(f"             other memories here: {', '.join(others)} (look at one with --agent-id)")
+    print(f"Person:      {runtime.scope.person_id}")
+    print(f"Project:     {runtime.scope.project_scope}")
+    print(f"Database:    {runtime.db_path}")
+    try:
+        problem = config_problem()
+    except Exception:
+        problem = ""
+    if problem:
+        print(f"Config:      can't be read: {config_path()} ({problem})")
+        print("  ATTENTION:  Mnemos is using its defaults, so nothing in its config applies "
+              "(the agent id, the store, every setting). Fix the file or move it aside.")
+
+
+def _other_memories(db_path) -> list[str]:
+    """The agents with a store of their own in ~/.mnemos besides ``db_path``'s,
+    by name; never the shared memory. Only names are read."""
+    try:
+        here = Path(db_path).expanduser().resolve()
+        folder = Path.home() / ".mnemos"
+        return sorted(
+            path.stem for path in folder.glob("*.db")
+            if path.resolve() != here and path.stem not in ("shared-memory", "shared")
+        )[:8]
+    except OSError:
+        return []
 
 
 def _print_meaning_availability() -> None:
@@ -4330,10 +5431,11 @@ def _print_background_status(scope) -> None:
                 f"Background:   not scheduled — run 'mnemos daemon install --write' "
                 f"({backend})"
             )
-        if any(scheduled(job) for job in scheduler.HOUR_JOBS):
-            print(f"Quiet hours:  on (mnemos daemon status says when; '{_HOURS_OFF}' ends them)")
+        hours = _state.hours_now(scope.agent_id)
+        if any(hour["on"] for hour in hours.values()):
+            print(f"Quiet hours:  on: {_hours_on_words(hours)} ('mnemos hours' shows and changes them)")
         else:
-            print(f"Quiet hours:  off ('{_HOURS_ON}' turns them on)")
+            print("Quiet hours:  off ('mnemos hours' shows them, and turns each one on)")
     except Exception:
         print("Background:   unknown")
 
@@ -4388,7 +5490,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         print("Restart Claude Desktop to expose the new tools.")
         # This one command is all of Claude Desktop's setup, so it does
         # setup's part between sessions too.
-        return _background_setup(args, ask_hours=True)
+        return _background_setup(args, say_hours=True)
 
     if args.client == "claude-code":
         # Claude Code keeps its MCP servers in its own config, which its own
@@ -4453,7 +5555,7 @@ def _cmd_hermes(args: argparse.Namespace) -> int:
         quickstart_hermes,
         render_plugin_shim,
     )
-    from .integrations.hermes.scope import profile_home
+    from .integrations.hermes.scope import SettingsUnreadable, profile_home
 
     if getattr(args, "profile", None):
         try:
@@ -4462,6 +5564,16 @@ def _cmd_hermes(args: argparse.Namespace) -> int:
             print(exc, file=sys.stderr)
             return 1
 
+    try:
+        return _cmd_hermes_in(args, install_hermes_plugin, quickstart_hermes, build_diagnostics,
+                              format_diagnostics, render_plugin_shim)
+    except SettingsUnreadable as exc:
+        print(exc, file=sys.stderr)  # nothing written, and no traceback for a file a person can mend
+        return 1
+
+
+def _cmd_hermes_in(args, install_hermes_plugin, quickstart_hermes, build_diagnostics,
+                   format_diagnostics, render_plugin_shim) -> int:
     if args.hermes_command == "install":
         result = install_hermes_plugin(
             hermes_home=args.hermes_home,
@@ -4604,7 +5716,7 @@ def _without_mnemos_hooks(path: Path, *, write: bool) -> tuple[int, str]:
     found = 0
     for event, subcommand in (
         ("SessionStart", "session-start"), ("UserPromptSubmit", "prompt"),
-        ("BeforeAgent", "prompt"),
+        ("BeforeAgent", "prompt"), ("Stop", "stop"),
     ):
         listed = hooks.get(event)
         if not isinstance(listed, list):
@@ -4662,10 +5774,12 @@ def _remove_registered_server(tool: str, parts: list[str], *, write: bool) -> st
     return f"{line} said: {said[:200]}"
 
 
-def _hours_taken_out(*, write: bool) -> tuple[list[str], list[str]]:
+def _hours_taken_out(*, write: bool, keys: tuple[str, ...] = ("hermes", "openclaw"),
+                     hermes_homes: list[Path] | None = None) -> tuple[list[str], list[str]]:
     """The quiet hours connect --hours put in an agent's own scheduler: what's there or
     was removed, and what went wrong. Each Hermes home has a scheduler of its own, and a
-    job left in one would keep waking that agent, on its provider, for a command that's gone."""
+    job left in one would keep waking that agent, on its provider, for a command that's gone.
+    ``hermes_homes`` narrows Hermes to those homes (every one it knows, by default)."""
     from .integrations.hermes.installer import known_hermes_homes
     from .setup import agent_hours as _hours
 
@@ -4686,103 +5800,257 @@ def _hours_taken_out(*, write: bool) -> tuple[list[str], list[str]]:
             f"{label}: the quiet hours ({len(held)} jobs) {'removed from' if write else 'in'} its scheduler"
         )
 
-    home_was = os.environ.get("HERMES_HOME")
-    default = (Path.home() / ".hermes").resolve()
-    try:
-        for home in known_hermes_homes():
-            os.environ["HERMES_HOME"] = str(home)
-            take_out("hermes", "Hermes" if home.resolve() == default else f"Hermes ({home})")
-    finally:
-        if home_was is None:
-            os.environ.pop("HERMES_HOME", None)
-        else:
-            os.environ["HERMES_HOME"] = home_was
-    take_out("openclaw", "OpenClaw")
+    if "hermes" in keys:
+        home_was = os.environ.get("HERMES_HOME")
+        default = (Path.home() / ".hermes").resolve()
+        try:
+            for home in known_hermes_homes() if hermes_homes is None else hermes_homes:
+                os.environ["HERMES_HOME"] = str(home)
+                take_out("hermes", "Hermes" if home.resolve() == default else f"Hermes ({home})")
+        finally:
+            if home_was is None:
+                os.environ.pop("HERMES_HOME", None)
+            else:
+                os.environ["HERMES_HOME"] = home_was
+    if "openclaw" in keys:
+        take_out("openclaw", "OpenClaw")
     return done, problems
 
 
-def _cmd_uninstall(args: argparse.Namespace) -> int:
-    """Take Mnemos out of every client its setup writes to, and unschedule
-    its jobs. Its memories stay: they are the agent's, and this says where
-    they are. Without ``--write`` it only says what it would do."""
-    write = bool(args.write)
-    done: list[str] = []
-    problems: list[str] = []
+def _hours_it_runs_out(key: str, agent_id: str, *, write: bool) -> tuple[list[str], list[str]]:
+    """The quiet hours an agent runs: the hour jobs ``mnemos hours`` scheduled on this
+    machine for the memory it opens, which start it, on the person's plan or account, so
+    they go with it. Claude Code runs all three, except a dream the memory's hours run
+    through Codex (``state.hour_runner``); Codex runs only that dream. Only those jobs: the
+    memory's upkeep stays, since another agent may open it, and so does what's kept of the
+    hours (their times, the person's answer, who runs them), so connecting again finds them
+    as they were."""
+    from .setup import scheduler
 
+    name = RUNNER_NAMES[key]
+    codex_dreams = _state.hour_runner(agent_id)["runner"] == "codex"
+    if key == "codex" and not codex_dreams:
+        return [], []
+    backend = scheduler.detect_backend()
+    if backend == "unsupported":
+        return [], []
+    blueprint = scheduler.plan(agent_id=agent_id, mnemos_command="mnemos", has_model=False, backend=backend)
+    theirs = [entry for entry in blueprint["hours"]
+              if (entry["job"].name == "hour-dream" and codex_dreams) == (key == "codex")]
+    crontab = _read_crontab_safe() if backend == "crontab" else ""
+    found = scheduler.installed(blueprint, theirs, crontab)
+    if not found:
+        return [], []
+    if write:
+        try:
+            _take_hours_off(blueprint, found)
+        except (OSError, RuntimeError) as exc:
+            return [], [f"{name}: its quiet hours couldn't be taken off the scheduler: {exc}"]
+    names = ", ".join(HOUR_NAMES[entry["job"].name.removeprefix("hour-")] for entry in found)
+    return [f"{name}: its quiet hours for {agent_id} ({names}) "
+            f"{'removed from' if write else 'in'} this machine's scheduler"], []
+
+
+# What `mnemos uninstall <agent>` can take Mnemos out of, in the order --all goes.
+_UNINSTALL_AGENTS = ("claude-code", "claude-desktop", "codex", "gemini", "grok", "openclaw", "hermes")
+
+
+def _take_mnemos_out_of(key: str, name: str, *, write: bool,
+                        hermes_homes: list[Path] | None = None,
+                        hours_of: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
+    """Take Mnemos out of one agent: its hooks, its own server, and what else connect put
+    there for it. Nothing of any other agent's is touched; Grok's borrowed server and the
+    Claude Code hooks Grok also runs are Claude Code's, so they stay with it.
+    ``hours_of`` names, for Claude Code and Codex, the memory whose quiet hours that
+    agent runs, taken out with it (``_hours_it_runs_out``); one not named is left to the
+    caller."""
     from .setup import connect as _connect
     from .setup import harnesses as _harnesses
 
-    for label, path in (
-        ("Claude Code", _claude_code_settings_path()),
-        ("Codex", _codex_hooks_path()),
-        ("Gemini CLI", _connect.gemini_settings_path()),
-    ):
-        count, problem = _without_mnemos_hooks(path, write=write)
+    done: list[str] = []
+    problems: list[str] = []
+    verb = "removed from" if write else "in"
+
+    if key == "claude-desktop":
+        path = _claude_desktop_config_path()
+        removed, problem = _without_desktop_server(path, name, write=write)
+        if problem:
+            problems.append(problem)
+        if removed:
+            done.append(f"Claude Desktop: the {name} server {verb} {path}")
+        return done, problems
+
+    h = _harnesses.get(key)
+    hooks_file = _claude_code_settings_path() if key == "claude-code" else _connect.hooks_path(h)
+    if key in ("claude-code", "codex", "gemini") and hooks_file is not None:
+        count, problem = _without_mnemos_hooks(hooks_file, write=write)
         if problem:
             problems.append(problem)
         if count:
             hooks = "hook" if count == 1 else "hooks"
-            done.append(f"{label}: {count} Mnemos {hooks} {'removed from' if write else 'in'} {path}")
+            done.append(f"{h.label}: {count} Mnemos {hooks} {verb} {hooks_file}")
 
-    removed, problem = _without_desktop_server(_claude_desktop_config_path(), args.name, write=write)
-    if problem:
-        problems.append(problem)
-    if removed:
-        done.append(
-            f"Claude Desktop: the {args.name} server {'removed from' if write else 'in'} "
-            f"{_claude_desktop_config_path()}"
-        )
-
-    # The agents connect sets up. Only a server of Mnemos's own is removed: a
-    # server another tool put under the same name stays, and so does the one
-    # Grok borrows from Claude Code.
-    own = {
-        key: any(not s.inherited for s in _connect.servers(_harnesses.get(key)))
-        for key in ("gemini", "grok", "openclaw")
-    }
-    for label, tool, parts in (
-        ("Claude Code", "claude", ["mcp", "remove", "--scope", "user", args.name]),
-        ("Codex", "codex", ["mcp", "remove", args.name]),
-        *(
-            (label, tool, parts)
-            for key, label, tool, parts in (
-                ("gemini", "Gemini CLI", "gemini", ["mcp", "remove", "--scope", "user", args.name]),
-                ("grok", "Grok", "grok", ["mcp", "remove", args.name]),
-                ("openclaw", "OpenClaw", "openclaw", ["mcp", "unset", args.name]),
-            )
-            if own[key]
-        ),
-    ):
-        said = _remove_registered_server(tool, parts, write=write)
+    # Only a server of Mnemos's own is removed: a server another tool put under the same
+    # name stays, and so does the one Grok borrows from Claude Code.
+    remove = {
+        "claude-code": ("claude", ["mcp", "remove", "--scope", "user", name]),
+        "codex": ("codex", ["mcp", "remove", name]),
+        "gemini": ("gemini", ["mcp", "remove", "--scope", "user", name]),
+        "grok": ("grok", ["mcp", "remove", name]),
+        "openclaw": ("openclaw", ["mcp", "unset", name]),
+    }.get(key)
+    if remove and (key in ("claude-code", "codex")
+                   or any(not s.inherited for s in _connect.servers(h))):
+        said = _remove_registered_server(remove[0], remove[1], write=write)
         if said.startswith(("ran", "would run")):
-            done.append(f"{label}: {said}")
+            done.append(f"{h.label}: {said}")
         elif said:
-            problems.append(f"{label}: {said}")
+            problems.append(f"{h.label}: {said}")
 
-    hook_dir = _connect.openclaw_hook_dir()
-    if hook_dir.is_dir() and (hook_dir / "handler.js").is_file():
-        if write:
-            _remove_registered_server("openclaw", ["hooks", "disable", "mnemos-wake"], write=True)
-            shutil.rmtree(hook_dir, ignore_errors=True)
-        done.append(f"OpenClaw: the mnemos-wake hook {'removed from' if write else 'in'} {hook_dir}")
+    if key == "openclaw":
+        hook_dir = _connect.openclaw_hook_dir()
+        if hook_dir.is_dir() and (hook_dir / "handler.js").is_file():
+            if write:
+                _remove_registered_server("openclaw", ["hooks", "disable", "mnemos-wake"], write=True)
+                shutil.rmtree(hook_dir, ignore_errors=True)
+            done.append(f"OpenClaw: the mnemos-wake hook {verb} {hook_dir}")
 
-    from .integrations.hermes.installer import known_hermes_homes, remove_from_hermes
+    if key == "hermes":
+        from .integrations.hermes.installer import known_hermes_homes, remove_from_hermes
 
-    for home in known_hermes_homes():
-        said, trouble = remove_from_hermes(home, write=write)
+        for home in known_hermes_homes() if hermes_homes is None else hermes_homes:
+            said, trouble = remove_from_hermes(home, write=write)
+            done.extend(said)
+            problems.extend(trouble)
+
+    if key in ("hermes", "openclaw"):
+        said, trouble = _hours_taken_out(write=write, keys=(key,), hermes_homes=hermes_homes)
         done.extend(said)
         problems.extend(trouble)
+    if (hours_of or {}).get(key):
+        said, trouble = _hours_it_runs_out(key, hours_of[key], write=write)
+        done.extend(said)
+        problems.extend(trouble)
+    return done, problems
 
-    said, trouble = _hours_taken_out(write=write)
-    done.extend(said)
-    problems.extend(trouble)
+
+def _cmd_uninstall(args: argparse.Namespace) -> int:
+    """Take Mnemos out of one agent (``mnemos uninstall codex``), or with ``--all`` out
+    of every client its setup writes to, and unschedule its jobs. Its memories stay: they
+    are the agent's, and this says where they are. Without ``--write`` it only says what
+    it would do; ``--write`` with neither an agent nor ``--all`` writes nothing, because
+    taking Mnemos out of every agent cuts every other mind here off from its memory."""
+    from .setup import connect as _connect
+    from .setup import harnesses as _harnesses
+
+    write = bool(args.write)
+    everything = bool(getattr(args, "all", False))
+    asked = getattr(args, "agent", None)
+    profile = getattr(args, "profile", None)
+    key = None
+    if asked:
+        known = _harnesses.get(asked)
+        key = "claude-desktop" if asked in ("claude-desktop", "desktop") else (known.key if known else None)
+        if key not in _UNINSTALL_AGENTS:
+            print(f"I don't know an agent called {asked!r}. The ones Mnemos can be taken out of: "
+                  f"{', '.join(_UNINSTALL_AGENTS)}.", file=sys.stderr)
+            return 1
+        if everything:
+            print(f"Name an agent or pass --all, not both: mnemos uninstall {key} --write takes "
+                  "Mnemos out of that one alone.", file=sys.stderr)
+            return 1
+    if profile and key != "hermes":
+        print("--profile is Hermes' own: mnemos uninstall hermes --profile <name>", file=sys.stderr)
+        return 1
+    if write and not key and not everything:
+        print("Name the agent to take Mnemos out of, or pass --all for every agent at once. Nothing "
+              "was removed.", file=sys.stderr)
+        print("  One agent (every other agent keeps its memory): mnemos uninstall codex --write",
+              file=sys.stderr)
+        print("  Every agent on this machine, and the scheduled jobs: mnemos uninstall --all --write",
+              file=sys.stderr)
+        print("See what each has first: mnemos uninstall", file=sys.stderr)
+        return 1
+
+    hermes_homes = None
+    if key == "hermes":
+        if profile:
+            from .integrations.hermes.scope import profile_home
+
+            try:
+                hermes_homes = [profile_home(profile)]
+            except ValueError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+        else:
+            hermes_homes = [_connect.hermes_home()]
+
+    # What this agent's memory is, read before anything is taken out.
+    kept = None
+    if key and key != "claude-desktop":
+        home_was = os.environ.get("HERMES_HOME")
+        if hermes_homes:
+            os.environ["HERMES_HOME"] = str(hermes_homes[0])
+        try:
+            kept = _connect.existing_scope(_harnesses.get(key))
+        finally:
+            if hermes_homes:
+                if home_was is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = home_was
+
+    # The quiet hours Claude Code and Codex run are their memory's hour jobs: they start
+    # them. With --all, the scope's own go with its upkeep below; each agent's go here
+    # when its memory is another.
+    hours_of: dict[str, str] = {}
+    for runner in ("claude-code", "codex"):
+        if key not in (None, runner):
+            continue
+        from .simple_scope import resolve_scope
+
+        found = kept if key else _connect.existing_scope(_harnesses.get(runner))
+        memory = (resolve_scope(agent_id=found[0], db_path=found[1]) if found and any(found)
+                  else _cli_scope(args))
+        if key or memory.agent_id != _cli_scope(args).agent_id:
+            hours_of[runner] = memory.agent_id
+
+    done: list[str] = []
+    problems: list[str] = []
+    for each in (key,) if key else _UNINSTALL_AGENTS:
+        said, trouble = _take_mnemos_out_of(each, args.name, write=write, hermes_homes=hermes_homes,
+                                            hours_of=hours_of)
+        done.extend(said)
+        problems.extend(trouble)
 
     if done:
         print("Removed:" if write else "Would remove:")
         for line in done:
             print(f"  {line}")
     else:
-        print("No Mnemos hooks or server entries were found.")
+        where = f" in {key}" if key else ""
+        print(f"No Mnemos hooks or server entries were found{where}.")
+
+    if key:
+        from .simple_scope import resolve_scope
+
+        print()
+        if kept is not None or (done and key != "claude-desktop"):
+            # A server or hook that names no memory opens the default one.
+            memory = resolve_scope(agent_id=(kept or (None, None))[0], db_path=(kept or (None, None))[1])
+            print(f"Its memory stays, in {Path(memory.db_path).expanduser()}. It is {memory.agent_id}'s; "
+                  "delete it yourself only if you mean to.")
+            print("Upkeep for that memory stays scheduled: another agent may open it too. If none does: "
+                  f"mnemos daemon uninstall --agent-id {memory.agent_id} --write")
+        print("Every other agent is left as it is.")
+        if not write:
+            print(f"Re-run with --write to remove Mnemos from {key}.")
+        elif key != "claude-desktop":
+            print(f"To connect it again, with a memory of its own: mnemos connect {key}"
+                  f"{' --profile ' + profile if profile else ''} --write")
+        for problem in problems:
+            print(f"Note: {problem}", file=sys.stderr)
+        return 1 if problems and write else 0
 
     print()
     blueprint = _blueprint(args)
@@ -4792,7 +6060,12 @@ def _cmd_uninstall(args: argparse.Namespace) -> int:
     print()
     print(f"The memories stay, in {folder}. They are the agent's; delete that folder yourself only if you mean to.")
     if not write:
-        print("Re-run with --write to remove Mnemos.")
+        if everything:
+            print("Re-run with --write to remove Mnemos from every agent.")
+        else:
+            print("Nothing was removed. To take Mnemos out of one agent, name it, and every other agent "
+                  "keeps its memory: mnemos uninstall codex --write. Out of every agent at once: "
+                  "mnemos uninstall --all --write")
     for problem in problems:
         print(f"Note: {problem}", file=sys.stderr)
     return 1 if (jobs or problems) and write else 0

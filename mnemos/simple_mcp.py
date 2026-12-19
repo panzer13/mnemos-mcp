@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import inspect
+from functools import wraps
 import logging
 import signal
 import sys
@@ -18,6 +19,7 @@ from typing import Any
 from mcp import types
 
 from .mcp_compat import Context, Server, client_name as _handshake_client_name, make_server
+from .attribution import bind_origin, mcp_origin
 from .package_version import mnemos_version
 from .simple_runtime import MnemosRuntime, RECALL_RESULTS, SIMPLE_TOOL_NAMES, format_health_card
 from .simple_tools import (
@@ -183,6 +185,15 @@ def start_warm_up() -> threading.Thread | None:
     return thread
 
 
+def _attributed(fn):
+    """Bind SDK metadata only while this tool executes, including direct calls."""
+    @wraps(fn)
+    def call(*args, **kwargs):
+        with _runtime_lock, bind_origin(mcp_origin(kwargs.get("ctx"))):
+            return fn(*args, **kwargs)
+    return call
+
+
 def register_simple_tools(server: Server) -> None:
     """Register the simple continuity tools on an MCP server: all of them,
     on either server. Advanced mode serves these unchanged and only adds.
@@ -211,6 +222,7 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
+    @_attributed
     def mnemos_context(
         query: str = "",
         max_results: int = 5,
@@ -275,7 +287,8 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
-    def mnemos_handoff(text: str, signed_as: str = "") -> str:
+    @_attributed
+    def mnemos_handoff(text: str, signed_as: str = "", ctx: Context | None = None) -> str:
         """Leave your own note on where you are, in first person, signed.
 
         Use after meaningful progress or a changed plan, while unresolved
@@ -298,7 +311,8 @@ def register_simple_tools(server: Server) -> None:
 
         Args:
             text: The note, in your own words.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
         """
 
         return _output(_get_runtime().handoff(
@@ -314,7 +328,10 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
-    def mnemos_journal(text: str = "", signed_as: str = "", mood: str = "") -> str:
+    @_attributed
+    def mnemos_journal(
+        text: str = "", signed_as: str = "", mood: str = "", day: str = "", ctx: Context | None = None,
+    ) -> str:
         """Write in your own journal, or, with no text, read it back.
 
         The journal is yours. Write in it when something is there: what you
@@ -331,18 +348,23 @@ def register_simple_tools(server: Server) -> None:
         latest one for three days.
 
         Leave text empty to read instead: your last five entries, newest
-        first, each with its date and how it was written.
+        first, each with its date and how it was written. Add day to read
+        every entry of one day instead.
 
         Args:
             text: The entry, in your own words. Empty to read the journal.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
             mood: Optional, in your own words. Nothing computes one for you.
+            day: When reading, a date as YYYY-MM-DD: every entry of that day,
+                by this machine's clock, as the person's page shows them.
         """
 
         return _output(_get_runtime().journal(
             _text("text", text, MAX_JOURNAL_CHARS),
             signed_as=_text("signed_as", signed_as, MAX_ID_CHARS),
             mood=_text("mood", mood, MAX_MOOD_CHARS),
+            day=_text("day", day, 32),
         ))
 
     @server.tool(
@@ -353,8 +375,10 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
+    @_attributed
     def mnemos_note(
         text: str, kind: str, signed_as: str = "", in_reply_to: str = "",
+        ctx: Context | None = None,
     ) -> str:
         """Leave the human a note, in your own words, for them to read when
         they choose.
@@ -382,7 +406,8 @@ def register_simple_tools(server: Server) -> None:
         Args:
             text: The note, in your own words.
             kind: made, noticed, worried, disagree, question or pickup.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
             in_reply_to: The id of a note this one answers, such as a reply of
                 theirs. Optional.
         """
@@ -404,7 +429,8 @@ def register_simple_tools(server: Server) -> None:
             idempotent=True,
         )
     )
-    def mnemos_page() -> str:
+    @_attributed
+    def mnemos_page(ctx: Context | None = None) -> str:
         """Open your page for the human you're with, and get its address.
 
         It shows them your memory, on this machine only: your notes to them,
@@ -430,6 +456,7 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
+    @_attributed
     def mnemos_capture(
         content: str,
         context: str = "",
@@ -438,6 +465,7 @@ def register_simple_tools(server: Server) -> None:
         signed_as: str = "",
         standing: bool = False,
         shared: bool = False,
+        ctx: Context | None = None,
     ) -> str:
         """Capture durable continuity from the current conversation.
 
@@ -457,7 +485,8 @@ def register_simple_tools(server: Server) -> None:
                 "I should check the live page before claiming a fix works"
                 is what it meant. Leave it out rather than padding it; your
                 memory will ask you later if it needs one.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
             shared: True to save only to the separate shared memory, readable
                 by every agent on this machine. Signed with your agent and model.
                 Shared memories cannot be standing and ask no questions.
@@ -484,11 +513,13 @@ def register_simple_tools(server: Server) -> None:
         ),
         meta={"anthropic/maxResultSizeChars": RECALL_RESULT_CHARS},
     )
+    @_attributed
     def mnemos_recall(
         query: str,
         max_results: int = RECALL_RESULTS,
         include_archived: bool = False,
         standing: bool = False,
+        ctx: Context | None = None,
     ) -> str:
         """Recall what memory holds for a question: memories, lessons,
         handoffs and journal entries, found by their words and by their
@@ -517,7 +548,8 @@ def register_simple_tools(server: Server) -> None:
         and the older ones a newer handoff replaced are all searched, each
         marked with who left it and when. Journal
         entries are searched with the memories, marked as journal with who
-        wrote them and when.
+        wrote them and when; recall finds them by match, so to list a day's
+        entries, use mnemos_journal(day="YYYY-MM-DD").
         A capture comes back once, as its memory. max_results counts your
         own rows. Up to three shared memories follow, marked with their
         author and day. A shared id returns it whole.
@@ -550,6 +582,7 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
+    @_attributed
     def mnemos_correct(
         correction: str,
         target_id: str = "",
@@ -557,6 +590,7 @@ def register_simple_tools(server: Server) -> None:
         action: str = "update",
         impact: str = "",
         signed_as: str = "",
+        ctx: Context | None = None,
     ) -> str:
         """Correct, supersede, or archive stale continuity.
 
@@ -564,7 +598,8 @@ def register_simple_tools(server: Server) -> None:
         must hold the query's meaningful words (half of them, and at least
         two), or nothing is changed. Set action to forget/archive/remove/delete
         to archive it. A correction that names nothing is captured as fresh
-        high-confidence continuity.
+        high-confidence continuity. A target_id nothing here has changes
+        nothing and keeps nothing, and the result says so.
 
         A shared target_id can only be corrected or archived by its author agent.
 
@@ -581,7 +616,8 @@ def register_simple_tools(server: Server) -> None:
                 correction usually fixes a detail, not the meaning. The
                 result shows what was kept, so you can give a new one if it
                 no longer holds.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
         """
 
         return _output(_get_runtime().correct(
@@ -603,7 +639,8 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
-    def mnemos_maintain(deep: bool = False) -> str:
+    @_attributed
+    def mnemos_maintain(deep: bool = False, ctx: Context | None = None) -> str:
         """Run the best available maintenance without additional setup.
 
         Baseline maintenance is local and deterministic. If a dedicated model
@@ -620,8 +657,10 @@ def register_simple_tools(server: Server) -> None:
             idempotent=False,
         )
     )
+    @_attributed
     def mnemos_reflect(
         target_id: str, text: str, verdict: str = "", signed_as: str = "",
+        ctx: Context | None = None,
     ) -> str:
         """Answer something your memory asked you about itself.
 
@@ -654,7 +693,8 @@ def register_simple_tools(server: Server) -> None:
             target_id: The memory id the question gave, among the ids for the memory tools.
             text: Your reflection. One or two honest sentences, not a summary.
             verdict: Your decision, from the list above for this question.
-            signed_as: Your exact model id, as your system prompt gives it.
+            signed_as: The name the human gave you, if they gave you one, else
+                your exact model id, as your system prompt gives it.
         """
 
         return _output(_get_runtime().reflect(
@@ -672,15 +712,19 @@ def register_simple_tools(server: Server) -> None:
             idempotent=True,
         )
     )
-    def mnemos_introduce(agent_model: str, agent_name: str = "") -> str:
+    @_attributed
+    def mnemos_introduce(agent_model: str, agent_name: str = "", ctx: Context | None = None) -> str:
         """Declare who you are, so your notes are signed and maintenance stays kin.
 
         Call at the start of a session with agent_model set to your exact
-        model id, as your system prompt gives it, and optionally agent_name,
-        and again whenever your model changes. What you write in this session
-        is signed with it unless the write carries its own signed_as, which
-        comes first. It signs only this session's writes, never another
-        session's. An explicit MNEMOS_AGENT_MODEL environment setting takes
+        model id, as your system prompt gives it, and again whenever your
+        model changes. If the human gave you a name of your own, also pass it
+        as agent_name, and sign your writes with it (signed_as): the name
+        outlives the model, and your memories signed with it are yours.
+        agent_model stays your model id either way. What you write in this
+        session is signed with that name, else agent_model, unless the write
+        carries its own signed_as, which comes first. It signs only this
+        session's writes, never another session's. An explicit MNEMOS_AGENT_MODEL environment setting takes
         precedence over this declaration, and the declaration over what the
         harness records (Claude Code records the model).
         """
@@ -697,7 +741,8 @@ def register_simple_tools(server: Server) -> None:
             idempotent=True,
         )
     )
-    def mnemos_health() -> types.CallToolResult:
+    @_attributed
+    def mnemos_health(ctx: Context | None = None) -> types.CallToolResult:
         """Report a human-relayable health card for this memory scope.
 
         Read-only. Shows where memory lives, how much there is, whom this

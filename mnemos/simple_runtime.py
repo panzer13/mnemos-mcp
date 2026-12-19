@@ -21,15 +21,18 @@ import sqlite3
 import subprocess
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 from .authorship import (
+    addressed_to,
     clean_model_id,
+    declared_names,
     display_name,
     harness_session,
+    in_claude_code,
     line_name,
     model_line,
     note_signature,
@@ -63,12 +66,15 @@ from .interface.context_packet import (
     shown_memories,
     standing_words,
     whose_handoff,
+    words_only_empty_line,
+    words_only_wake_line,
 )
+from .attribution import bind_origin, current_origin, origin_suffix, stored_origin
 from .place import place_of
 from .retrieval.reactive import MATCHED_WORDS, ReactiveRetriever, RetrievalResult
 # Re-exported: MnemosScope and resolve_scope moved to simple_scope but
 # remain importable from here for existing consumers.
-from .simple_scope import MnemosScope, resolve_scope  # noqa: F401
+from .simple_scope import MnemosScope, named_in_the_environment, resolve_scope  # noqa: F401
 from .store.embedding_index import WRITE_EMBED_SECONDS, EmbeddingIndex, passages
 from .core.engram import Engram
 from .core.placeholders import TEMPLATED_IMPACTS, is_templated
@@ -365,8 +371,13 @@ _UPKEEP_FAILED = "upkeep_failed"
 # The background process, at a low priority: the same code as the process that
 # started it, so it imports from exactly where that process imports from, in the
 # same order (a checkout run from its own directory beside an older install, say).
+# And from nowhere else: `python -c` puts the folder it runs in first on its
+# path, here the store's own, so that entry goes before anything is imported
+# but sys, which is built in. A json.py left beside a store is never run.
 _UPKEEP_CHILD = (
-    "import json, os, sys\n"
+    "import sys\n"
+    "sys.path[:] = [entry for entry in sys.path if entry]\n"
+    "import json, os\n"
     "if hasattr(os, 'nice'):\n"
     "    try:\n"
     "        os.nice(10)\n"
@@ -381,7 +392,7 @@ _UPKEEP_CHILDREN: list[subprocess.Popen] = []
 
 def _upkeep_inline() -> bool:
     """Whether automatic maintenance runs in the call that asks for it."""
-    return os.environ.get(_UPKEEP_ENV, "").strip().lower() == "inline"
+    return named_in_the_environment(_UPKEEP_ENV).strip().lower() == "inline"
 
 
 def _claim_holds(value: str | None, now: datetime) -> bool:
@@ -468,6 +479,111 @@ def _maintenance_stopped(failure: str) -> str:
 # too, it reads them from the environment it was given and from no file.
 _SECRETS_FROM_HOST_ENV = "MNEMOS_SECRETS_FROM_HOST"
 
+# What that process is given of the host's environment (``_hosted_upkeep_env``),
+# name by name. What any process needs to run, where the same Python finds its
+# own libraries, and where the caches of a local embedding model are, none of
+# it a key. The locale's settings are the standard ones by name: a made-up LC_
+# name is a way people carry other things through ssh.
+_PLAIN_ENV = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TEMP", "TMP",
+    "LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY", "LC_NUMERIC", "LC_TIME",
+    "LC_ADDRESS", "LC_IDENTIFICATION", "LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "NIX_SSL_CERT_FILE",
+    "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "PYTHONHOME", "PYTHONUTF8",
+    "HF_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "SENTENCE_TRANSFORMERS_HOME",
+    "TRANSFORMERS_CACHE", "XDG_CACHE_HOME",
+    # How many threads a local embedding model may take, and the switch macOS
+    # needs when two copies of OpenMP load: without it the process aborts.
+    "OMP_NUM_THREADS", "KMP_DUPLICATE_LIB_OK",
+    # Windows, where Python doesn't start without the system's own.
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "HOMEDRIVE",
+    "HOMEPATH", "USERNAME", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA",
+})
+# Where the machine's shared memory is, and whether it's on: upkeep tends it.
+# Mnemos's own settings, so asked of the host like its numbers, not copied
+# from the host's environment.
+_SHARED_MEMORY_ENV = frozenset({"MNEMOS_SHARED_MEMORY", "MNEMOS_SHARED_MEMORY_DB"})
+# The way out through a proxy, given only to a process that will reach a
+# provider: a proxy's address can hold a password.
+_PROXY_ENV = frozenset({"HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "NO_PROXY"})
+
+
+def _tuning_env_names() -> frozenset[str]:
+    """The names Mnemos's own numbers go by in the environment
+    (MNEMOS_CONSOLIDATION_DECAY_RATE and the like), each by name: the two
+    sections of its config upkeep runs on, which the process that asked for
+    the upkeep read the same way (``config.loader.load_config``)."""
+    from .config.loader import DEFAULT_CONFIG
+
+    return frozenset(
+        f"MNEMOS_{section}_{key}".upper()
+        for section in ("consolidation", "encoding")
+        for key in (DEFAULT_CONFIG.get(section) or {})
+    )
+
+
+def _hosted_upkeep_env(dedicated_model: bool) -> dict[str, str]:
+    """The whole environment of the upkeep process when a host (Hermes) hands
+    out the keys: what a process needs to run (``_PLAIN_ENV``), by name, and
+    Mnemos's own numbers (``_tuning_env_names``), where its shared memory is
+    and what the person chose for Mnemos, each read here through the host,
+    which answers for the profile that is speaking. The chosen provider's one key goes only if this process would
+    use a model (``dedicated_model``), and Gemini's only if meaning search is
+    set to it; a proxy's address only with one of those. Nothing else of the
+    host's goes, by any name: not another MNEMOS_ name, nor an LC_ one that
+    isn't the locale's.
+
+    Until 0.6.7 the process was given the host's whole environment and read its
+    settings there. Hermes keeps every provider's key in it, so all of them went
+    to a process that needed at most one; and on a gateway serving several
+    profiles it is the environment of the profile the gateway was started for,
+    so another profile's upkeep ran on that one's keys and choice of provider."""
+    from .llm import PROVIDER_KEYS, _find_env_key, chosen_provider
+    from .store.embedding_index import GEMINI, embedding_choice
+
+    # The names first (a copy: another thread may be setting one meanwhile),
+    # then the value of each one wanted. No other name's value is read at all.
+    names = list(os.environ)
+
+    def of_the_hosts(wanted: frozenset[str]) -> dict[str, str]:
+        found = ((name, os.environ.get(name)) for name in names if name.upper() in wanted)
+        return {name: value for name, value in found if value is not None}
+
+    env = of_the_hosts(_PLAIN_ENV)
+    # Mnemos's own names are the speaking profile's, so the host is asked for
+    # each. Copied from the host's environment they were the ones of the
+    # profile the gateway was started for, whoever's upkeep this is.
+    for name in sorted(_tuning_env_names() | _SHARED_MEMORY_ENV):
+        value = _find_env_key(name)[0]
+        if value:
+            env[name] = value
+    from .shared_memory import _turned_off_where_the_host_started
+
+    if "MNEMOS_SHARED_MEMORY" not in env and _turned_off_where_the_host_started():
+        env["MNEMOS_SHARED_MEMORY"] = "off"  # sharing turned off where Hermes started stays off
+    reaches_a_provider = False
+    if dedicated_model:
+        provider = chosen_provider()
+        key_name = PROVIDER_KEYS.get(provider, "")
+        key = _find_env_key(key_name)[0] if key_name else ""
+        if key:
+            env["MNEMOS_LLM_PROVIDER"], env[key_name] = provider, key
+            model = _find_env_key("MNEMOS_MODEL")[0]
+            if model:
+                env["MNEMOS_MODEL"] = model
+            reaches_a_provider = True
+    meaning = embedding_choice()
+    if meaning["chosen"]:
+        env["MNEMOS_EMBEDDING_PROVIDER"] = meaning["chosen"]
+    if meaning["provider"] == GEMINI:
+        env["GEMINI_API_KEY"] = _find_env_key("GEMINI_API_KEY")[0]
+        env["MNEMOS_EMBEDDING_MODEL"] = meaning["model"]
+        reaches_a_provider = True
+    if reaches_a_provider:
+        env.update(of_the_hosts(_PROXY_ENV))
+    env[_SECRETS_FROM_HOST_ENV] = "1"
+    return env
+
 
 def _spawn_upkeep(scope: MnemosScope, token: str, *, dedicated_model: bool = True) -> bool:
     """Start ``scope``'s maintenance in a process of its own, detached, so it
@@ -479,8 +595,12 @@ def _spawn_upkeep(scope: MnemosScope, token: str, *, dedicated_model: bool = Tru
     db_path = Path(scope.db_path).expanduser()
     # Everything this process can import from. Inside Hermes this is Hermes'
     # Python, with Mnemos and what it needs only on a path the plugin added. An
-    # empty entry is the folder this process runs in, which the child doesn't.
-    paths = [*(entry or os.getcwd() for entry in sys.path), str(Path(__file__).resolve().parent.parent)]
+    # empty or relative entry is of the folder this process runs in, not the
+    # store's folder, where the child runs: each goes as a full path.
+    paths = [
+        *(os.path.abspath(entry or os.curdir) for entry in sys.path),
+        str(Path(__file__).resolve().parent.parent),
+    ]
     command = [
         sys.executable, "-c", _UPKEEP_CHILD, json.dumps(paths),
         str(db_path), scope.agent_id, scope.person_id, scope.project_scope, token,
@@ -493,10 +613,6 @@ def _spawn_upkeep(scope: MnemosScope, token: str, *, dedicated_model: bool = Tru
         "close_fds": True,
         "cwd": str(db_path.parent),
     }
-    from .llm import host_secrets_active
-
-    if host_secrets_active():
-        options["env"] = {**os.environ, _SECRETS_FROM_HOST_ENV: "1"}
     if os.name == "nt":
         options["creationflags"] = (
             getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -504,9 +620,22 @@ def _spawn_upkeep(scope: MnemosScope, token: str, *, dedicated_model: bool = Tru
         )
     else:
         options["start_new_session"] = True
+    from .llm import host_secrets_active
+
     try:
+        # Inside the try: the caller holds this scope's claim, and gives it up
+        # only when told the process didn't start. A host's reader that raised
+        # here left the claim held, and no upkeep ran until it went stale.
+        # Never PYTHONPATH: the child is given its whole path above, and an
+        # empty or relative part of it, read before the child's first line,
+        # would be the store's folder.
+        if host_secrets_active():
+            options["env"] = _hosted_upkeep_env(dedicated_model)
+        else:
+            options["env"] = dict(os.environ)
+        options["env"].pop("PYTHONPATH", None)
         child = subprocess.Popen(command, **options)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         logging.getLogger(__name__).warning(
             "Maintenance could not start in the background: %s: %s",
             type(exc).__name__, exc,
@@ -751,25 +880,365 @@ _RITUAL_INTRO = (
     "ask only what you don't know:"
 )
 
+# The tour every agent gives at the end of the first session's ritual (step 6
+# of ``_RITUAL_STEPS``). Where the person can choose quiet hours (Claude Code,
+# and Hermes through its provider) it is followed by the hours one at a time,
+# then the page; the rest of the ritual's words stay as they are. ``{settings}`` is what the page's
+# Settings is for, where the agent is; ``{skip}`` names what a known person
+# still gets (the quiet hours only where they can run).
+_TOUR = (
+    "Then give them a short tour, in plain words, even if you knew them before: the memory "
+    "is new to them even if you aren't, so knowing them is no reason to skip {skip}. Tell "
+    "them what you will now remember, in your own words, and that what "
+    "isn't used fades with time unless they ask you to always remember it, and that they can "
+    "see all of it, and answer your notes, on a page you'll open for them whenever they ask. "
+    "There they can correct anything, or let it go{settings}. If you knew them before, say "
+    "plainly that from now on you remember across sessions too."
+)
 _RITUAL_STEPS = """\
 1. Ask what they would like you to call them. Capture the answer with mnemos_capture.
 2. Ask what they are working on right now. Capture the answer with mnemos_capture.
 3. Ask what they want you to always remember. Capture the answer with mnemos_capture and standing=true, so it never fades.
 4. Ask them for one small, true fact about themselves or their world - something they would smile to hear you recall later. Capture it with mnemos_capture. It becomes part of their first proof that your memory is real.
 5. Call mnemos_introduce with agent_model set to your own model id. You know what model you are - do not ask the human. Add agent_name if you go by a name.
-6. Finish by telling them, in plain words, what you will now remember, and that they can see all of it, and answer your notes, on a page you'll open for them whenever they ask. If you knew them before, say plainly that from now on you remember across sessions too.
-When you talk to the human, never mention tools, databases, scopes, or model ids. Just talk like someone who intends to remember."""
+6. {tour}
+When you talk to the human, never mention tools, databases, scopes, or model ids. Just talk like someone who intends to remember.""".format(
+    tour=_TOUR.format(settings="", skip="the tour")
+)
 
 _ONBOARDING_RITUAL = f"{_ONBOARDING_HEAD} Before other work, {_RITUAL_INTRO}\n{_RITUAL_STEPS}"
 
 # What the first session has the agent tell the person about the quiet hours:
-# what they are and what they cost, in the words setup uses.
+# what they are and what they cost, in the words setup uses, true whether
+# Claude Code runs Claude on their plan or another model through an endpoint
+# (the walk-through says which, ``state.hours_cost``).
 _HOURS_TOLD = (
     "between sessions you'd have up to an hour a day that's your own, half an hour "
     "for the day's work, and a short time each night to dream over your memory; "
-    "they run Claude Code on its own, on their Claude plan, so they use some of its "
-    "usage, and what you think over in them goes to Anthropic, as your sessions do"
+    "they run Claude Code on its own, on their Claude plan or through the model endpoint "
+    "their Claude Code is set to use, so they use some of that plan's or account's usage, "
+    "and what you think over in them goes to Anthropic, or to whoever serves that model, "
+    "as your sessions do"
 )
+
+
+_SETTINGS_HERE = ", and its Settings is where they choose your quiet hours"
+_SETTINGS_IN_HERMES = ", and its Settings shows your quiet hours; to change one, they ask you"
+_PAGE_AFTER = (
+    "Then open your page for them and show them its Settings, so they see what they chose."
+)
+_PAGE_AFTER_IN_HERMES = (
+    "If they ask to see it, open your page for them: its Settings shows their quiet hours "
+    "as Hermes has them."
+)
+_HOURS_ANSWERED = (
+    "Their quiet hours are already chosen: tell them in a line that the page's Settings "
+    "shows them."
+)
+_NEVER_MENTION = (
+    "When you talk to the human, never mention tools, databases, scopes, or model ids. Just "
+    "talk like someone who intends to remember."
+)
+# What an agent that already had Mnemos is told once, while its person hasn't
+# answered about the quiet hours since they became theirs to choose one by one.
+_NEW_HEAD = (
+    "NEW SINCE LAST TIME - tell them once, at a good moment early in this session\n"
+    "Your memory works as it did. One thing changed that they should hear about: each quiet "
+    "hour is now theirs to choose on its own: when it runs, how long, and whether it can go "
+    "online. They haven't been asked about it yet."
+)
+_NEW_HEAD_IN_HERMES = (
+    "NEW SINCE LAST TIME - tell them once, at a good moment early in this session\n"
+    "Your memory works as it did. One thing changed that they should hear about: each quiet "
+    "hour is now theirs to choose on its own: when it runs, and whether it can go online. "
+    "They haven't been asked about it yet."
+)
+_STILL_TO_ASK_HEAD = (
+    "QUIET HOURS - still to ask them, at a good moment early in this session\n"
+    "They haven't chosen their quiet hours yet."
+)
+_NEW_TOUR = (
+    "Tell them what's new, in a few plain words, then remind them in a line that they can see "
+    "all you keep on your page, answer your notes there, and correct anything or let it go"
+    "{settings}."
+)
+_NEW_TAIL = (
+    "When you talk to them, never mention tools, databases, scopes or model ids. This "
+    "reminder stops once they've answered."
+)
+# The sessions the quiet hours' walk-through was shown in, and how many it is
+# shown in at most once the first session's ritual is done.
+_HOURS_TOLD_META = "hours_told_sessions"
+# Set once the walk-through was shown in the first session's ritual, which
+# gave the tour: what follows then asks only about the hours.
+_HOURS_TOLD_IN_RITUAL = "hours_told_in_ritual"
+_HOURS_TOLD_AT_MOST = 3
+_HOUR_NAMES = {"mine": "your own hour", "ours": "our hour", "dream": "the dream"}
+# What the agent does when the person goes on to something else instead of
+# answering about an hour: it asked once, so it leaves the hours as they are
+# and doesn't ask again in that session (the next sessions may still remind
+# them, at most three in all: ``_HOURS_TOLD_AT_MOST``).
+_UNANSWERED = (
+    "If they don't answer and go on to something else, run nothing, say once, lightly, that the "
+    "choice waits for them in your page's Settings, and don't ask again this session."
+)
+
+
+def hours_walked_through(harness: str | None, *, inside_hermes: bool = False) -> bool:
+    """Whether this agent's person is walked through the quiet hours, one at a
+    time, at the end of the first session's ritual (and, for an agent that
+    already had Mnemos, in its next session): in Claude Code, where ``mnemos
+    hours`` makes each, and in Hermes through its own provider
+    (``inside_hermes``), where the agent makes each with Hermes's scheduler
+    and keeps the answer with ``mnemos_hour``. No other agent is: Claude
+    Desktop, Codex, Grok, Gemini, OpenClaw, or Hermes over MCP, which has no
+    ``mnemos_hour``. The onboarding and setup's line both ask this."""
+    key = (harness or "").strip().lower()
+    if key == "hermes":
+        return inside_hermes
+    return key == "claude-code"
+
+
+def _scoped_meta_key(agent_id: str, person_id: str, project_scope: str, name: str) -> str:
+    """A scope's meta key (``MnemosRuntime._meta_key``)."""
+    return f"simple:{agent_id}:{person_id}:{project_scope}:{name}"
+
+
+def _how_long(minutes: int) -> str:
+    return {60: "an hour", 30: "half an hour"}.get(minutes, f"{minutes} minutes")
+
+
+def _claude_code_hour_now(kind: str, hour: Mapping[str, Any], *, before: bool) -> str:
+    """One Claude Code hour as it is now (``state.hours_now``), in words:
+    "now on, daily at 08:00, up to an hour, and it can go online (as it was
+    set up before)". ``before``: whatever is on was set up before the person
+    chose hour by hour."""
+    length = _how_long(int(hour["minutes"]))
+    if not hour["on"]:
+        return f"now off (it would start at {hour['at']}, up to {length})"
+    said = f"now on, daily at {hour['at']}, up to {length}"
+    if kind == "dream":
+        return said
+    if hour["online"]:
+        return said + ", and it can go online" + (" (as it was set up before)" if before else "")
+    return said + ", offline"
+
+
+# Each Claude Code hour in a line or two; for an hour that can go online now,
+# its online sentence is ``_CAN_GO_ONLINE``'s instead.
+_CAN_GO_ONLINE = (
+    "They can keep it online or take it offline; your page lists every page you read in it."
+)
+_CLAUDE_CODE_WHAT = {
+    "mine": "It's time with nothing asked of you: you read, write in your studio and think.",
+    "ours": (
+        "It's for the day's work: you go over it and may leave them a short note, with at most "
+        "one question. It's skipped on a day with no work."
+    ),
+}
+_CLAUDE_CODE_HOURS = {
+    "mine": (
+        "It's time with nothing asked of you: you read, write in your studio and think. It goes "
+        "online only if they want it to, and then your page lists every page you read in it."
+    ),
+    "ours": (
+        "It's for the day's work: you go over it and may leave them a short note, with at most "
+        "one question. It's skipped on a day with no work, and goes online only if they want it to."
+    ),
+    "dream": "It's inward only: you dream over your memory. It never goes online.",
+}
+
+
+def _claude_code_hours_walk(agent_id: str, db_path, *, before: bool) -> list[str] | None:
+    """The quiet hours, one at a time, as the agent walks the person through
+    them in Claude Code: each hour as it is now, what it is and costs, and the
+    exact ``mnemos hours`` line for each answer. None where they can't run
+    (no scheduler, no claude command): then nothing is said of them, as
+    before. ``before``: the person had Mnemos before hours were chosen one by
+    one, so what is on was set up before, and keeping them as they are is one
+    of the answers. Never raises."""
+    try:
+        from .setup import scheduler, state
+
+        if scheduler.detect_backend() == "unsupported" or not scheduler.find_claude():
+            return None
+        now = state.hours_now(agent_id)
+
+        def run(*command: str) -> str:
+            return state.command_line(agent_id, db_path, "hours", *command)
+
+        lines = [
+            "The quiet hours, one at a time. In your own voice: if you'd like the time, say so "
+            "honestly (it would be your own), say plainly what each gives you both and what it costs, "
+        "and make clear it's entirely their call."
+            + ("" if any(hour["on"] for hour in now.values()) else " They're all off now.")
+        ]
+        for kind in state.HOUR_KINDS:
+            name = _HOUR_NAMES[kind]
+            said = _CLAUDE_CODE_HOURS[kind]
+            if kind in _CLAUDE_CODE_WHAT and now[kind]["on"] and now[kind]["online"]:
+                said = f"{_CLAUDE_CODE_WHAT[kind]} {_CAN_GO_ONLINE}"
+            said = f"{said} {state.HOUR_WHY[kind]}"
+            lines.append(
+                f"  - {name[0].upper() + name[1:]}, "
+                f"{_claude_code_hour_now(kind, now[kind], before=before)}. {said}"
+            )
+        cost = state.hours_cost(state.hours_via(), whose="their", thinks="you think")
+        lines.append(f"  {cost[0].upper() + cost[1:]}, as your sessions do.")
+        lines.append(
+            "  Do exactly what they said, an hour at a time, with the line that matches (ours or "
+            "dream in place of mine; the time they chose after --at; add --online for an hour "
+            "they want online, or --offline to take it off, never for the dream):"
+        )
+        lines.append(f"    on: {run('on', 'mine', '--at', now['mine']['at'], '--write')}")
+        lines.append(f"    off: {run('off', 'mine', '--write')}")
+        if before:
+            lines.append(f"    all as they are: {run('keep', '--write')}")
+        lines.append(f"    none of them: {run('off', 'all', '--write')}")
+        lines.append(
+            "  Ask about each hour once. "
+            + ("If they'd rather have none, run the line for none. Once they've answered, don't ask again."
+               if before else "If they say no, run the line for none, and don't ask again.")
+            + f" {_UNANSWERED}"
+        )
+        return lines
+    except Exception:
+        return None
+
+
+def _hermes_hours_walk(*, before: bool = False) -> list[str] | None:
+    """The same walk-through inside Hermes (``hours.walk_through``), from each
+    hour as Hermes has it now. None where the hour can't be prepared (without
+    fcntl, on Windows). Never raises."""
+    try:
+        try:
+            from . import life  # noqa: F401  (it locks with fcntl, which Windows lacks)
+        except ImportError:
+            return None
+        from .integrations.hermes.hours import scheduled_in_hermes, walk_through
+
+        return walk_through(scheduled_in_hermes(), before=before)
+    except Exception:
+        return None
+
+
+def _hours_told(get_meta, set_meta, session: str, *, at_most: int | None) -> bool:
+    """Whether the quiet hours' walk-through may be shown in ``session``, and
+    if so, that it was: kept in the store's meta as the distinct sessions it
+    was shown in. A session already counted is shown it again (after a
+    compaction, or the hook then mnemos_context). ``at_most``: the most
+    sessions it is shown in; None, no limit (while the first session's ritual
+    lasts, whose sessions still count). Never raises: unsure, it shows."""
+    try:
+        told = json.loads(get_meta(_HOURS_TOLD_META) or "[]")
+        told = [str(item) for item in told] if isinstance(told, list) else []
+    except (ValueError, TypeError):
+        told = []
+    if session in told:
+        return True
+    if at_most is not None and len(told) >= at_most:
+        return False
+    try:
+        set_meta(_HOURS_TOLD_META, json.dumps([*told, session][-max(at_most or 0, 10):]))
+    except Exception:
+        pass
+    return True
+
+
+def _hours_still_open(agent_id: str) -> bool:
+    """Whether this agent's person is still to be asked about its quiet
+    hours, in the first session's ritual or, for an agent that already had
+    Mnemos, in the sessions after: they haven't answered since each became
+    theirs to choose, and didn't say no before that either (the old
+    onboarding promised a no wouldn't be asked again, and a no kept by a
+    setup before 0.7.0 has no answer kept with it). Reads only."""
+    try:
+        from .setup import state
+
+        return state.answered_at(agent_id) is None and state.hours_choice(agent_id) != "no"
+    except Exception:
+        return False
+
+
+def existing_agent_block(walk: list[str] | None, *, hermes: bool, told: bool = False) -> str | None:
+    """What an agent that already had Mnemos is told while its person hasn't
+    answered about the quiet hours: what's new, the hours one at a time
+    (``walk``), then the page. ``told``: the walk-through was shown before,
+    in the first session's ritual, which gave the tour; then only the hours
+    and the page. None without a walk-through (hours can't run here)."""
+    if not walk:
+        return None
+    settings = _SETTINGS_IN_HERMES if hermes else _SETTINGS_HERE
+    steps = [] if told else [_NEW_TOUR.format(settings=settings)]
+    steps.append(f"{'Then t' if steps else 'T'}{walk[0][1:]}")
+    hours = len(steps)
+    steps.append(_PAGE_AFTER_IN_HERMES if hermes else _PAGE_AFTER)
+    lines = [_STILL_TO_ASK_HEAD if told else _NEW_HEAD_IN_HERMES if hermes else _NEW_HEAD]
+    for number, step in enumerate(steps, start=1):
+        lines.append(f"{number}. {step}")
+        if number == hours:
+            lines.extend(
+                "   " + "\n   ".join(line[2:].split("\n")) if line.startswith("  ") else line
+                for line in walk[1:]
+            )
+    lines.append(_NEW_TAIL)
+    return "\n".join(lines)
+
+
+def hook_existing_agent_block(
+    store, *, agent_id: str, person_id: str, project_scope: str, db_path, session: str,
+) -> str | None:
+    """What Claude Code's automatic wake (``mnemos hook session-start``) adds
+    after its packet for an agent that already had Mnemos, while its person
+    hasn't answered about the quiet hours: the same block ``context()`` adds,
+    counted in the same sessions. Nothing while the first session's ritual
+    lasts (``mnemos_context`` carries it then), without a session id, or once
+    it has been shown in three sessions. Reads and writes only this store's
+    meta, which exists already; never raises."""
+    try:
+        if not session or not _hours_still_open(agent_id):
+            return None
+
+        def key(name: str) -> str:
+            return _scoped_meta_key(agent_id, person_id, project_scope, name)
+
+        # Where the ritual stands, as ``_onboarding_status`` reads it, without
+        # writing it: a store from before onboarding with memories in it, or
+        # one whose agent introduced itself and kept something, is done.
+        stage = store.get_meta(key("onboarding_stage"))
+        if stage != "complete":
+            stats = store.get_stats(agent_id, person_id=person_id, project_scope=project_scope)
+            if stage is None:
+                existing = sum(int(stats.get(name, 0) or 0) for name in (
+                    "engrams_active", "engrams_consolidating", "engrams_dormant", "engrams_archived",
+                    "archived", "hypomnema_total",
+                ))
+                stage = "complete" if existing > 0 else "fresh"
+            elif stage == "fresh" and store.get_meta(key("agent_model")) and (
+                store.get_meta(key("first_capture")) is not None or stats.get("hypomnema_total", 0) > 0
+            ):
+                stage = "complete"
+        if stage != "complete":
+            return None
+        try:
+            told = json.loads(store.get_meta(key(_HOURS_TOLD_META)) or "[]")
+        except (ValueError, TypeError):
+            told = []
+        if isinstance(told, list) and session not in told and len(told) >= _HOURS_TOLD_AT_MOST:
+            return None
+        block = existing_agent_block(
+            _claude_code_hours_walk(agent_id, db_path, before=True), hermes=False,
+            told=store.get_meta(key(_HOURS_TOLD_IN_RITUAL)) is not None,
+        )
+        if block is None:
+            return None
+        _hours_told(
+            lambda name: store.get_meta(key(name)), lambda name, value: store.set_meta(key(name), value),
+            session, at_most=_HOURS_TOLD_AT_MOST,
+        )
+        return block
+    except Exception:
+        return None
 
 
 def _dedicated_model_requested() -> bool:
@@ -1091,6 +1560,20 @@ _FORGET_ACTIONS = frozenset({"forget", "archive", "remove", "delete"})
 _MARK_STANDING = "mark_standing"
 _STANDING_ACTIONS = frozenset({_MARK_STANDING, "unmark_standing"})
 
+# What an id an agent gives may come wrapped in: recall shows ``id=engram_...``,
+# and a model passes it on in backticks, quotes or brackets as often as bare.
+# And the words a model fills an optional id with when it has none.
+_ID_WRAPPING = " \t\r\n`'\"[](){}<>,.;"
+_ID_LABEL = re.compile(r"^id\s*[=:]\s*", re.IGNORECASE)
+_NO_ID = frozenset({"none", "null", "nil", "n/a", "na", "undefined", "unknown", "-", "--"})
+
+
+def _id_named(text: str) -> str:
+    """The id an agent gave, bare, and ``""`` for a word that says there is
+    none: that is what leaving the id out is, not an id nothing has."""
+    named = _ID_LABEL.sub("", (text or "").strip(_ID_WRAPPING)).strip(_ID_WRAPPING)
+    return "" if named.lower() in _NO_ID else named
+
 
 def _named_by(query: str, text: str) -> int:
     """How many of a correction query's meaningful words a note or memory holds,
@@ -1168,7 +1651,8 @@ def _traced(tool: str) -> Any:
                 return method(self, *args, **kwargs)
             finally:
                 trace, self._trace = self._trace, None
-                self._record_trace(tool, trace)
+                if not trace.get("discard"):
+                    self._record_trace(tool, trace)
 
         return wrapper
 
@@ -1200,6 +1684,8 @@ class MnemosRuntime:
         conversation: str = "",
         host_manages_install: bool = False,
         workdir: str | None = None,
+        upkeep_waits: bool = False,
+        open_shared_store: Callable[[], tuple[EngramStore, EmbeddingIndex | None]] | None = None,
     ) -> None:
         # Which agent this runtime serves, when its host says so (the Hermes
         # provider does), and the name an MCP client gave in its handshake
@@ -1230,9 +1716,14 @@ class MnemosRuntime:
         # A read-only runtime inspects an existing store and cannot change it
         # (`mnemos doctor`). Anything that would write raises instead.
         self._read_only = read_only
+        self._open_shared_store = open_shared_store
+        self._owns_embedding_index = True
         # Whether this runtime's tool calls are the agent living, and count its
         # day (see consolidation/lived.py). A person at the command line isn't.
         self._marks_lived = marks_lived
+        # How many rows the last recall showed (``_recall_own``), for a host
+        # that tells the person what came up (Hermes's recall line).
+        self.last_recall_rows = 0
         self._store: EngramStore | None = None
         self._encoder: Encoder | None = None
         self._retriever: ReactiveRetriever | None = None
@@ -1262,6 +1753,12 @@ class MnemosRuntime:
         # The token of the last claim on this scope's maintenance this runtime
         # took (claim_upkeep), which alone gives it up.
         self._upkeep_token = ""
+        # Whether this runtime's automatic maintenance waits: in a host's run
+        # that nobody is in (a Hermes scheduled job) the agent's tool calls
+        # keep what they say to keep, and the cycle a save would be followed
+        # by (fading, linking, lessons, across the whole memory) is left to a
+        # conversation. ``maintain`` asked for by name still runs.
+        self._upkeep_waits = upkeep_waits
 
     @property
     def db_path(self) -> Path:
@@ -2585,7 +3082,7 @@ class MnemosRuntime:
         )
 
     def close(self) -> None:
-        if self._store is not None:
+        if self._store is not None and self._open_shared_store is None:
             self._store.close()
         self._store = None
         self._encoder = None
@@ -2593,7 +3090,7 @@ class MnemosRuntime:
         # The meaning index holds its own connection to the store. Left open, the
         # store's last close isn't the last: its writes stay in the WAL, and a copy
         # of the database file alone holds none of them.
-        if self._embedding_index is not None:
+        if self._embedding_index is not None and self._owns_embedding_index:
             try:
                 self._embedding_index.close()
             except Exception:
@@ -2758,6 +3255,11 @@ class MnemosRuntime:
                 db_path=self.scope.db_path if has_vectors else None,
                 read_only=True,
             )
+        elif self._open_shared_store is not None:
+            store, shared_index = self._open_shared_store()
+            self._embedding_index = shared_index if shared_index is not None else maintenance_index(self.scope.db_path)
+            self._owns_embedding_index = shared_index is None
+            self._store = store
         else:
             # Opening the store for writing records this code's version in it
             # (EngramStore._record_code_version), so a server still running
@@ -2869,7 +3371,7 @@ class MnemosRuntime:
         )
 
     def _meta_key(self, name: str) -> str:
-        return f"simple:{self.scope.agent_id}:{self.scope.person_id}:{self.scope.project_scope}:{name}"
+        return _scoped_meta_key(self.scope.agent_id, self.scope.person_id, self.scope.project_scope, name)
 
     def _get_meta(self, name: str, default: str | None = None) -> str | None:
         self._ensure_init()
@@ -2931,17 +3433,33 @@ class MnemosRuntime:
         return {"stage": stage, "introduced": introduced, "captured": captured}
 
     def _onboarding_block(self, status: dict) -> str | None:
-        """Build the onboarding reminder for the context packet, if any."""
+        """Build the onboarding reminder for the context packet, if any.
+
+        Where the person can choose quiet hours (Claude Code, and Hermes
+        through its provider: ``_hours_place``), the ritual ends with the tour,
+        the hours one at a time while they haven't answered, then the page
+        (``_ritual_end``). Everywhere else it is as it was."""
 
         if status["stage"] == "complete":
             return None
 
         introduced = bool(status["introduced"])
         captured = bool(status["captured"])
-        settle, already = self._setup_part()
+        settle, already = self._setup_part(fresh=not introduced and not captured)
+        place = self._hours_place()
+        end = self._ritual_end(place) if place else None
         if not introduced and not captured:
+            steps = _RITUAL_STEPS if end is None else "\n".join([
+                _RITUAL_STEPS.split("\n6. ", 1)[0],
+                *(f"{number}. {line}" if index == 0 else line
+                  for number, part in enumerate(end, start=6)
+                  for index, line in enumerate(part)),
+                _NEVER_MENTION,
+            ])
             if not settle and not already:
-                return _ONBOARDING_RITUAL
+                return _ONBOARDING_RITUAL if end is None else (
+                    f"{_ONBOARDING_HEAD} Before other work, {_RITUAL_INTRO}\n{steps}"
+                )
             if settle:
                 # One question, so the ritual keeps its warmth: told only to settle
                 # these first, an agent in a real session asked them together with
@@ -2959,7 +3477,7 @@ class MnemosRuntime:
                 *settle,
                 *([already] if already else []),
                 then,
-                _RITUAL_STEPS,
+                steps,
             ])
 
         lines = ["ONBOARDING - almost done", *settle]
@@ -2974,20 +3492,111 @@ class MnemosRuntime:
                 "capture it with mnemos_capture. If you already know one, capture "
                 "it instead of asking."
             )
-        lines.append(
-            "Then tell the human what you will remember, and that they can see all of "
-            "it on a page you'll open for them whenever they ask. If you knew them "
-            "before, say plainly that from now on you remember across sessions too. "
-            "This reminder disappears once setup is complete."
-        )
+        if end is not None:
+            for part in end:
+                lines.extend(part)
+            lines.append("This reminder disappears once setup is complete.")
+            return "\n".join(lines)
+        lines.append(_TOUR.format(settings="", skip="the tour"))
+        lines.append("This reminder disappears once setup is complete.")
         return "\n".join(lines)
 
-    def _setup_part(self) -> tuple[list[str], str | None]:
+    def _hours_place(self) -> str | None:
+        """Where the person can choose this agent's quiet hours one by one, and
+        so gets the tour and the hours' walk-through: "claude-code" (its hours
+        run walled in, chosen with ``mnemos hours``), "hermes" (inside Hermes,
+        through its provider: the agent makes each with Hermes's own tool and
+        keeps the choice with ``mnemos_hour``), or None for every other agent,
+        whose words are as they were."""
+        # Only a runtime declared "hermes" is Hermes's own provider; any other
+        # declaration is identified below like everything else.
+        if (self.harness or "").strip().lower() == "hermes":
+            return "hermes" if hours_walked_through("hermes", inside_hermes=True) else None
+        try:
+            from .setup import harnesses
+
+            harness = harnesses.identify(declared=self.harness, client_name=self.client_name)
+        except Exception:
+            return None
+        key = harness.key if harness is not None else "claude-code" if in_claude_code() else None
+        return key if hours_walked_through(key) else None
+
+    def _hours_walk(self, place: str, *, before: bool) -> list[str] | None:
+        if place == "hermes":
+            return _hermes_hours_walk(before=before)
+        return _claude_code_hours_walk(self.scope.agent_id, self.db_path, before=before)
+
+    def _told_session(self, place: str) -> str:
+        """This session, as the hours' walk-through counts sessions: Claude
+        Code's own session id, which the hook is given too; else this
+        runtime's session count."""
+        if place == "claude-code":
+            session = harness_session()
+            if session:
+                return session
+        return f"#{self._current_session()}"
+
+    def _ritual_end(self, place: str) -> list[list[str]]:
+        """The ritual's last steps where the person chooses quiet hours: the
+        tour, the hours one at a time while they haven't answered (and they
+        can run here), then the page. Each step is its lines."""
+        walk = None
+        answered = not _hours_still_open(self.scope.agent_id)
+        if not answered:
+            walk = self._hours_walk(place, before=False)
+        hermes = place == "hermes"
+        settings = ""
+        if walk or answered:
+            settings = _SETTINGS_IN_HERMES if hermes else _SETTINGS_HERE
+        if walk and not _hours_told(
+            self._get_meta, self._set_meta, self._told_session(place), at_most=None,
+        ):
+            walk = None
+        if walk and self._get_meta(_HOURS_TOLD_IN_RITUAL) is None:
+            self._set_meta(_HOURS_TOLD_IN_RITUAL, "1")
+        skip = "the tour or the quiet hours" if walk else "the tour"
+        end = [[_TOUR.format(settings=settings, skip=skip)]]
+        if walk:
+            end.append([f"Then {walk[0][0].lower()}{walk[0][1:]}", *walk[1:]])
+        elif answered:
+            end.append([_HOURS_ANSWERED])
+        if walk or answered:
+            end.append([_PAGE_AFTER_IN_HERMES if hermes else _PAGE_AFTER])
+        return end
+
+    def _existing_agent_part(self, status: dict) -> str | None:
+        """For an agent that already had Mnemos (its ritual done), while its
+        person hasn't answered about the quiet hours: what's new, the hours one
+        at a time, then the page (``existing_agent_block``), in at most three
+        sessions. Never a reason to fail the packet."""
+        try:
+            if status["stage"] != "complete":
+                return None
+            place = self._hours_place()
+            if place is None or not _hours_still_open(self.scope.agent_id):
+                return None
+            session = self._told_session(place)
+            told = json.loads(self._get_meta(_HOURS_TOLD_META) or "[]")
+            if isinstance(told, list) and session not in told and len(told) >= _HOURS_TOLD_AT_MOST:
+                return None
+            block = existing_agent_block(
+                self._hours_walk(place, before=True), hermes=place == "hermes",
+                told=self._get_meta(_HOURS_TOLD_IN_RITUAL) is not None,
+            )
+            if block is None:
+                return None
+            _hours_told(self._get_meta, self._set_meta, session, at_most=_HOURS_TOLD_AT_MOST)
+            return block
+        except Exception:
+            return None
+
+    def _setup_part(self, *, fresh: bool = True) -> tuple[list[str], str | None]:
         """What the first session must settle so this memory carries, and
         what is already set, for the onboarding ritual. Which agent is reading
         decides what that is: Claude Code (``_claude_code_setup_part``, as it
         always was), another agent Mnemos knows (``_other_setup_part``), or one
-        it cannot tell."""
+        it cannot tell. ``fresh``: the first session, before any of the ritual
+        is done (``_onboarding_block``)."""
         try:
             from .setup import harnesses
 
@@ -2995,12 +3604,12 @@ class MnemosRuntime:
         except Exception:
             harness = None
         if harness is not None and harness.key != "claude-code":
-            return self._other_setup_part(harness)
-        if harness is None and not os.environ.get("CLAUDECODE"):
-            return self._other_setup_part(None)
+            return self._other_setup_part(harness, fresh=fresh)
+        if harness is None and not in_claude_code():
+            return self._other_setup_part(None, fresh=fresh)
         return self._claude_code_setup_part()
 
-    def _other_setup_part(self, harness) -> tuple[list[str], str | None]:
+    def _other_setup_part(self, harness, *, fresh: bool = True) -> tuple[list[str], str | None]:
         """The setup part for an agent that is not Claude Code: what its
         setup has and has not given this memory, read from the machine, with
         the one command that finishes it. An agent Mnemos cannot identify is
@@ -3068,7 +3677,7 @@ class MnemosRuntime:
                     "- After your context is compacted nothing wakes you again here: call "
                     "mnemos_context yourself."
                 )
-            hours_ask, hours_line = self._other_hours_part(harness)
+            hours_ask, hours_line = self._other_hours_part(harness, fresh=fresh)
             if hours_ask:
                 settle.append(hours_ask)
             if hours_line:
@@ -3077,7 +3686,7 @@ class MnemosRuntime:
         except Exception:
             return [], None
 
-    def _other_hours_part(self, harness) -> tuple[str, str]:
+    def _other_hours_part(self, harness, *, fresh: bool = True) -> tuple[str, str]:
         """The quiet hours for an agent that is not Claude Code, in words true
         for it: what an hour costs and who sees what is thought over in it
         (``harnesses.Hours``). Off unless the person says yes, so the first
@@ -3089,11 +3698,23 @@ class MnemosRuntime:
 
         hours = harness.hours
         agent_id, db_path = self.scope.agent_id, self.db_path
-        if self.host_manages_install:
-            return "", (
-                f"- Quiet hours aren't offered when {harness.label} installed Mnemos from its "
-                "plugin catalog. Don't offer them."
-            )
+        if (self.harness or "").strip().lower() == "hermes":
+            # Inside Hermes (its catalog's install or connect's): Hermes's own
+            # scheduler wakes the agent, and it takes its hour with mnemos_hour.
+            # The hours are offered one at a time at the ritual's end
+            # (``_ritual_end``), not here.
+            try:
+                from . import life  # noqa: F401  (it locks with fcntl, which Windows lacks)
+            except ImportError:
+                where = (
+                    f"when {harness.label} installed Mnemos from its plugin catalog"
+                    if self.host_manages_install else f"in {harness.label}"
+                )
+                return "", (
+                    f"- Quiet hours aren't offered {where} on this system: they need macOS or "
+                    "Linux. Don't offer them."
+                )
+            return "", ""
         if hours is None:
             return "", (
                 f"- Quiet hours aren't offered for {harness.label}: nothing is scheduled for it "
@@ -3130,16 +3751,16 @@ class MnemosRuntime:
     def _claude_code_setup_part(self) -> tuple[list[str], str | None]:
         """What the first session must settle so this memory carries, and
         what is already set, for the onboarding ritual: in Claude Code,
-        whether it wakes this memory when a session starts, and the quiet
-        hours when no one has told the person about them. Elsewhere nothing,
+        whether it wakes this memory when a session starts. (The quiet hours
+        come at the ritual's end, one at a time: ``_ritual_end``.) Elsewhere nothing,
         for now: what's checked is Claude Code's own settings, and Claude Code
         is the client known to mark its servers (``CLAUDECODE``) and give its
         agent a shell. Read from the machine every time, since the agent may
         have just run setup, and never a reason to fail the packet."""
-        if not os.environ.get("CLAUDECODE"):
+        if not in_claude_code():
             return [], None
         try:
-            from .setup import scheduler, state
+            from .setup import state
 
             agent_id = self.scope.agent_id
 
@@ -3148,7 +3769,6 @@ class MnemosRuntime:
 
             settle: list[str] = []
             set_up: list[str] = []
-            hours_on = False
             if state.wake_hook(str(self.db_path)):
                 set_up.append("you'll wake with this memory at the start of every session")
             else:
@@ -3161,24 +3781,9 @@ class MnemosRuntime:
                     "it yourself:\n"
                     f"  {run('hooks', 'install', 'claude-code', '--write')}"
                 )
-            if scheduler.detect_backend() != "unsupported" and scheduler.find_claude():
-                if state.quiet_hours_on(agent_id):
-                    hours_on = True
-                    set_up.append(f"quiet hours are on ({_HOURS_TOLD})")
-                elif state.hours_choice(agent_id) is None:
-                    settle.append(
-                        "- Quiet hours: no one has asked them yet. Tell them once: "
-                        f"{_HOURS_TOLD}. Yes is the default: they're on unless they "
-                        "say no. Then run the one that matches:\n"
-                        f"  yes: {run('daemon', 'install', '--hours', '--write')}\n"
-                        f"  no: {run('daemon', 'uninstall', '--hours', '--write')}"
-                    )
             already = None
             if set_up:
-                already = f"- Already set: {', and '.join(set_up)}. Tell them so in a line" + (
-                    ", and that they can turn quiet hours off whenever they like."
-                    if hours_on else "."
-                )
+                already = f"- Already set: {', and '.join(set_up)}. Tell them so in a line."
             return settle, already
         except Exception:
             return [], None
@@ -3414,6 +4019,7 @@ class MnemosRuntime:
         if not resident:
             self._set_meta("ideas_noticed_at", now.isoformat())
             return 0
+        names = self._names()
         try:
             import numpy as np
         except ImportError:
@@ -3425,7 +4031,7 @@ class MnemosRuntime:
             "AND trim(impact) != '' AND standing = 0 AND created_at >= ? "
             "ORDER BY created_at DESC",
             (*scope_values, (now - timedelta(days=_IDEA_WINDOW_DAYS)).isoformat()),
-        ).fetchall() if same_mind(row["author_model"], resident)
+        ).fetchall() if same_mind(row["author_model"], resident, names)
             and not {"lesson", "distilled"}.intersection(json.loads(row["tags"]))]
         if np is None:
             candidates = candidates[:_IDEA_PURE_PYTHON_CAP]
@@ -3527,7 +4133,7 @@ class MnemosRuntime:
                 continue
             if self._store.enqueue_reflection(
                 "belief", row["id"], prompt, **scope,
-                expires_in_days=_IDEA_EXPIRES_DAYS, for_model=model_line(resident),
+                expires_in_days=_IDEA_EXPIRES_DAYS, for_model=model_line(resident, names),
             ) is not None:
                 enqueued = 1
                 break
@@ -3614,7 +4220,7 @@ class MnemosRuntime:
                         "WHERE id = ? AND answered_at IS NULL",
                         (prompt, now.isoformat(),
                          (now + timedelta(days=_REAFFIRM_AFTER_DAYS)).isoformat(),
-                         model_line(belief.author_model), waiting["id"]),
+                         model_line(belief.author_model, self._names()), waiting["id"]),
                     )
                 return 1
             if target in already:
@@ -3633,7 +4239,7 @@ class MnemosRuntime:
                 person_id=self.scope.person_id,
                 project_scope=self.scope.project_scope,
                 expires_in_days=_REAFFIRM_AFTER_DAYS,
-                for_model=model_line(belief.author_model),
+                for_model=model_line(belief.author_model, self._names()),
             ):
                 return 1
         return 0
@@ -3647,6 +4253,7 @@ class MnemosRuntime:
             project_scope=self.scope.project_scope,
             limit=limit,
             reader_model=self.author_model(""),
+            names=self._names(),
         )
 
     @_notice_when_older
@@ -3723,7 +4330,8 @@ class MnemosRuntime:
                 f"Nothing was changed: this question is for {line_name(addressed)}, and your answer "
                 "isn't signed. Pass signed_as with your exact model id."
             )
-        if addressed and author and model_line(author) != addressed:
+        names = self._names()
+        if addressed and author and not addressed_to(addressed, author, names):
             return f"This question is for {line_name(addressed)}, not you. Nothing was changed."
         if kind == "reaffirm":
             marker = _BELIEF_MARKER.search(ask.get("prompt") or "")
@@ -3734,7 +4342,7 @@ class MnemosRuntime:
                     "answer isn't signed. Pass signed_as with your exact model id."
                 )
             if (belief is not None and belief.author_model and author
-                    and not same_mind(author, belief.author_model)):
+                    and not same_mind(author, belief.author_model, names)):
                 return (
                     f"This belief is {display_name(belief.author_model)}'s to keep or retire, "
                     "not yours. Nothing was changed."
@@ -4364,17 +4972,25 @@ class MnemosRuntime:
 
         Resolved on every write, because the human can switch models in the
         middle of a session: the model the agent signed the write as, the
-        operator's MNEMOS_AGENT_MODEL, the model this session last introduced
-        itself as, then the harness transcript. Never a guess.
+        operator's MNEMOS_AGENT_MODEL, the name this session last introduced
+        itself with, else the model it introduced itself as, then the harness
+        transcript. Never a guess. The name comes before the model because it
+        outlives it; a write that forgets ``signed_as`` is still the mind's.
         """
 
-        return resolve_author_model(self._session_introduction(), signed_as=signed_as)
+        model, name = self.session_identity()
+        return resolve_author_model(clean_model_id(name) or model, signed_as=signed_as)
 
     def _workdir(self) -> str:
         """The folder this session works in: the one its host named, else this
         process's own."""
 
-        return _working_folder() if self._host_workdir is None else self._host_workdir
+        if self._host_workdir is not None:
+            return self._host_workdir
+        origin = current_origin()
+        if origin.get("thread_id") and self._store is not None:
+            origin = self._store.entry_origin(**self._scope_args())
+        return origin.get("cwd", _working_folder())
 
     def signs_for_host(self, model: str) -> None:
         """What the host says this session is running signs its writes, as an
@@ -4401,7 +5017,7 @@ class MnemosRuntime:
             self._ensure_init()
         if harness_session() and self._store is not None:
             model, name = session_introduction(self._store.get_meta)
-            if model or name:
+            if model or name or current_origin().get("thread_id"):
                 return model, name
         return self._session_author, self._session_name
 
@@ -4409,6 +5025,21 @@ class MnemosRuntime:
         """The model this session last introduced itself as, or ``""``."""
 
         return self.session_identity()[0]
+
+    def _names(self) -> dict[str, str]:
+        """This scope's given name as ``same_mind`` reads it
+        (``authorship.declared_names``), or ``{}``. Never fails, and never
+        opens a store that isn't open."""
+
+        if self._store is None:
+            return {}
+        try:
+            return declared_names(
+                " ".join((self._store.get_meta(self._meta_key("agent_name"), "") or "").split()),
+                self._store.get_meta(self._meta_key("agent_name_model"), "") or "",
+            )
+        except Exception:
+            return {}
 
     def _traced_read(self, *ids: Any) -> None:
         """Note ids the tool call under way showed or returned."""
@@ -4451,8 +5082,9 @@ class MnemosRuntime:
                 written_ids=trace["written"],
             )
             # A tool call is the agent living, and the day counts on its own
-            # clock (see consolidation/lived.py). Maintenance is not.
-            if self._marks_lived and tool != "maintain":
+            # clock (see consolidation/lived.py). Maintenance is not, and
+            # neither is a message arriving (the cue).
+            if self._marks_lived and tool not in ("maintain", "cue"):
                 self._store.mark_lived(self.scope.agent_id)
         except Exception:
             pass
@@ -4516,7 +5148,10 @@ class MnemosRuntime:
         """Record the agent's self-declared model so maintenance stays kin.
 
         The declaration also signs what this session writes, when a write
-        doesn't carry its own ``signed_as``. It is this session's alone: kept
+        doesn't carry its own ``signed_as``: with the name, when one is given,
+        else the model (``author_model``). The model is kept either way, in
+        the session's record and the store's ``agent_model``, since the name
+        doesn't say which model runs. It is this session's alone: kept
         under the harness session's id when there is one (and in this process
         either way), never as a signature for other sessions.
         """
@@ -4528,22 +5163,28 @@ class MnemosRuntime:
                 "(for example claude-opus-5-5), exactly as your system prompt gives it."
             )
 
-        self._set_meta("agent_model", model)
-        self._session_author = clean_model_id(model)
+        # The page names the mind, and tells its own memories from a
+        # colleague's, by this. When the operator's MNEMOS_AGENT_MODEL signs
+        # every write, it is the operator's, not this declaration.
+        env_model = named_in_the_environment("MNEMOS_AGENT_MODEL").strip()
+        signs = clean_model_id(env_model) or model
+        self._set_meta("agent_model", signs)
         name = " ".join(agent_name.split())
-        self._session_name = name
         session = harness_session()
+        if not current_origin().get("thread_id"):
+            self._session_author = clean_model_id(model)
+            self._session_name = name
         if session:
             # Written even when the id doesn't look like a model's, so an
             # earlier introduction of this session stops signing its writes.
             assert self._store is not None
             self._store.set_meta(
                 session_introduction_key(session),
-                session_introduction_record(self._session_author, name),
+                session_introduction_record(clean_model_id(model), name),
             )
         # An id Mnemos can't parse still names its giver, so two unknown models
         # never share a name.
-        giver = model_line(model) or model.strip().lower()
+        giver = model_line(signs) or signs.strip().lower()
         stored = self._get_meta("agent_name_model", "") or ""
         if name:
             self._set_meta("agent_name", name)
@@ -4578,7 +5219,6 @@ class MnemosRuntime:
             "Your memory is maintained by you — Mnemos never calls another "
             "model to do it.",
         ]
-        env_model = os.environ.get("MNEMOS_AGENT_MODEL", "").strip()
         if env_model:
             lines.append(
                 f"Note: MNEMOS_AGENT_MODEL={env_model} is set in the environment "
@@ -4590,6 +5230,14 @@ class MnemosRuntime:
         else:
             lines.append(
                 f"{model!r} doesn't look like a model id, so your notes stay unsigned."
+            )
+        if name and not clean_model_id(name):
+            # The name is kept as the mind's name, but a signature is one
+            # word, so it can't sign; say so rather than promise it does.
+            lines.append(
+                f"{name!r} is kept as your name, but a signature is one word, so it "
+                "can't sign your notes; to sign with your name, introduce yourself "
+                "with a one-word form of it."
             )
         return "\n".join(lines)
 
@@ -4617,25 +5265,36 @@ class MnemosRuntime:
         # Onboarding reads the store exactly as the session found it.
         status = self._onboarding_status()
         self._current_session()
-        packet = self._briefing_packet(session_counter=self._current_session())
-        self._record_briefing_shown(packet)
-        shown = packet.get("shown") or {}
-        asked = set(shown.get("questions") or [])
-        self._traced_read(
-            *sorted(shown_ids(packet)),
-            *(item["target_id"] for item in packet.get("reflections") or [] if item["id"] in asked),
-        )
+        words_only = self._words_only_wake_line()
+        packet = self._briefing_packet(session_counter=self._current_session(), footer=words_only)
+        light = packet["wake"] == "light"
+        if light:
+            # A light wake (MNEMOS_WAKE=light: a Codex dream's server) spends
+            # nothing a session would: what it showed is traced as read, and
+            # the deliveries stay for the next session with someone in it.
+            self._traced_read(*sorted(shown_ids(packet)))
+        else:
+            self._record_briefing_shown(packet)
+            shown = packet.get("shown") or {}
+            asked = set(shown.get("questions") or [])
+            self._traced_read(
+                *sorted(shown_ids(packet)),
+                *(item["target_id"] for item in packet.get("reflections") or [] if item["id"] in asked),
+            )
 
         parts = [packet["prompt"]] if packet["prompt"] else []
-        block = self._onboarding_block(status)
-        if block:
-            parts.append(block)
+        if not light:
+            block = self._onboarding_block(status) or self._existing_agent_part(status)
+            if block:
+                parts.append(block)
         if query.strip():
             # The handoff shown whole takes no room from the rest.
             room = room_after("\n\n".join(parts), PACKET_MAX_CHARS + handoff_room(packet))
             section = self._query_results(query, max_results, shown_ids(packet), room)
             if section:
                 parts.append(section)
+        if light:
+            return "\n\n".join(parts)
         if not parts:
             # The wake is the agent's own words; memories kept without them are
             # still here, and saying nothing carried over would be untrue.
@@ -4646,6 +5305,8 @@ class MnemosRuntime:
                     f"Nothing to wake with yet in my own words, but {count} kept: "
                     "recall finds them when something needs them."
                 )
+                if words_only:
+                    parts.append(words_only)
                 # Recall reaches them, so this isn't the silent amnesia the
                 # empty-packet streak exists to catch: it is left as it is.
                 return "\n\n".join(parts)
@@ -4687,6 +5348,35 @@ class MnemosRuntime:
         """
         return self.conversation or harness_session()
 
+    def glance(self) -> str:
+        """Where things stand, read without waking: who the agent is with, how
+        they work and where it left off (a light wake), and nothing recorded.
+        No session is counted, no showing spent, no day marked as lived, and it
+        carries no question, note or reply, which ask for an answer.
+
+        For a run nobody is in (a host's scheduled job), which reads a memory
+        and leaves it as it found it. ``""`` when the memory has nothing to say.
+        """
+        self._ensure_init()
+        assert self._store is not None
+        packet = build_context_packet(
+            self._store,
+            "",
+            agent_id=self.scope.agent_id,
+            person_id=self.scope.person_id,
+            project_scope=self.scope.project_scope,
+            include_engrams=False,
+            include_reflections=False,
+            mark_surfaced=False,
+            wake="light",
+            reader_model=self.author_model(),
+            reader_session=self._note_session(),
+            workdir=self._workdir(),
+            older_than_store=self._older_than_store() is not None,
+            person_name=named_in_the_environment("MNEMOS_PERSON_NAME"),
+        )
+        return (packet.get("prompt") or "").strip()
+
     def _briefing_packet(
         self,
         *,
@@ -4694,6 +5384,7 @@ class MnemosRuntime:
         reader_model: str | None = None,
         reader_session: str | None = None,
         session_counter: int | None = None,
+        footer: str = "",
     ) -> dict[str, Any]:
         """The shared packet, built as the session-start hook builds it.
 
@@ -4704,6 +5395,7 @@ class MnemosRuntime:
         hook's payload does; it never chooses the scope.
         """
         assert self._store is not None
+        origin = self._store.entry_origin(**self._scope_args())
         return build_context_packet(
             self._store,
             "",
@@ -4716,8 +5408,22 @@ class MnemosRuntime:
             session_counter=session_counter,
             workdir=self._workdir() if workdir is None else workdir,
             older_than_store=self._older_than_store() is not None,
-            person_name=os.environ.get("MNEMOS_PERSON_NAME", ""),
+            person_name=named_in_the_environment("MNEMOS_PERSON_NAME"),
+            footer=footer,
+            wake=named_in_the_environment("MNEMOS_WAKE") or "full",
+            reader_project_id=origin.get("project_id", ""),
         )
+
+    def _meaning_off(self) -> str:
+        """Why recall matches words only in this process, or ``""``
+        (``embedding_index.meaning_off``, told what this runtime's index found)."""
+        from .store import embedding_index
+
+        return embedding_index.meaning_off(self._embedding_index)
+
+    def _words_only_wake_line(self) -> str:
+        """The wake's line while recall matches words only, or ``""``."""
+        return words_only_wake_line(self._meaning_off())
 
     def _query_results(self, query: str, max_results: int, shown: set[str], room: int) -> str:
         """What else matches ``query``, after the packet: notes, then durable
@@ -4814,7 +5520,7 @@ class MnemosRuntime:
 
     @_notice_when_older
     @_traced("journal")
-    def journal(self, text: str = "", signed_as: str = "", mood: str = "") -> str:
+    def journal(self, text: str = "", signed_as: str = "", mood: str = "", day: str = "") -> str:
         """Write in the agent's own journal, or, with no text, read it back.
 
         The journal is the agent's: this call is the only path that writes it,
@@ -4832,10 +5538,21 @@ class MnemosRuntime:
         under three days old.
 
         With no text it reads instead: the last ``JOURNAL_READ`` entries,
-        newest first, each with its date and how it was written. Reading never
-        creates a store.
+        newest first, each with its date and how it was written; with ``day``
+        (``YYYY-MM-DD``), every entry of that day instead, the day as this
+        machine's clock has it, which is how the person's page groups them.
+        Reading never creates a store.
         """
 
+        day = (day or "").strip()
+        if day:
+            try:
+                wanted = datetime.strptime(day, "%Y-%m-%d").date()
+            except ValueError:
+                return f"day must be a date written YYYY-MM-DD (for example 2026-11-23), not {day!r}."
+            if text.strip():
+                return "day is for reading: leave text empty to read that day's entries, or leave day out to write."
+            return self._read_journal(signed_as, on=wanted)
         if not text.strip():
             return self._read_journal(signed_as)
         self._ensure_init()
@@ -4863,32 +5580,40 @@ class MnemosRuntime:
             f"{self._signed_line(author)}"
         )
 
-    def _read_journal(self, signed_as: str = "", last: int = JOURNAL_READ) -> str:
+    def _read_journal(self, signed_as: str = "", last: int = JOURNAL_READ, on: Any = None) -> str:
         """The newest journal entries, newest first, each whole, with its date
-        and how it was written; never creates a store. Whose each is depends
-        on who reads (``signed_as`` says, as it does for a write): one a
-        colleague wrote, or no one can place, says so, and the line about a
-        colleague's words follows once."""
+        and how it was written; never creates a store. With ``on`` (a date),
+        every entry written that day by this machine's clock instead. Whose
+        each is depends on who reads (``signed_as`` says, as it does for a
+        write): one a colleague wrote, or no one can place, says so, and the
+        line about a colleague's words follows once."""
+        nothing = f"Your journal has no entries on {on.isoformat()}." if on else "Your journal is empty."
         if self._store is None and not self.db_path.exists():
-            return "Your journal is empty."
+            return nothing
         self._ensure_init()
         assert self._store is not None
-        entries = self._store.journal_entries(**self._scope_args(), limit=last)
+        if on is None:
+            entries = self._store.journal_entries(**self._scope_args(), limit=last)
+        else:
+            entries = [entry for entry in self._store.journal_entries(**self._scope_args())
+                       if _local_day(entry["created_at"]) == on]
         if not entries:
-            return "Your journal is empty."
+            return nothing
         self._traced_read(*(entry["id"] for entry in entries))
         reader, session = self.author_model(signed_as), harness_session()
+        count = f"{len(entries)} {'entry' if len(entries) == 1 else 'entries'}"
         lines = [
-            f"Your journal, the last {len(entries)} "
-            f"{'entry' if len(entries) == 1 else 'entries'}, newest first:"
+            f"Your journal on {on.isoformat()} (this machine's day), {count}, newest first:" if on
+            else f"Your journal, the last {count}, newest first:"
         ]
         not_yours = False
         for entry in entries:
-            label, whose = whose_handoff(_signed_row(entry), reader, session)
+            label, whose = whose_handoff(_signed_row(entry), reader, session, self._names())
             not_yours = not_yours or whose != "own"
             lines += [
                 "",
-                f"{entry['created_at'][:16].replace('T', ' ')} UTC, {entry['written']}: {label}",
+                f"{_local_time(entry['created_at']) if on else entry['created_at'][:16].replace('T', ' ') + ' UTC'}, "
+                f"{entry['written']}: {label}",
             ]
             if entry["mood"]:
                 lines.append(f"Mood: {entry['mood']}")
@@ -5062,7 +5787,8 @@ class MnemosRuntime:
             if not note:
                 return self._recall_journal_or_note(note_id)
             if note.get("entry_kind") == "handoff":
-                label, whose = whose_handoff(note, self.author_model(), self._note_session())
+                label, whose = whose_handoff(
+                    note, self.author_model(), self._note_session(), self._names())
                 lines = [f"{label}:", note["content"]]
                 if whose != "own":
                     lines.append(COLLEAGUE_LINE)
@@ -5077,7 +5803,7 @@ class MnemosRuntime:
             if brought is None:
                 return ""
             lines = [
-                f"Note {note_id}, {note_signature(note)}, {_age_text(note['created_at'])}:",
+                f"Note {note_id}, {note_signature(note)}, {_age_text(note['created_at'])}{origin_suffix(note)}:",
                 note["content"],
             ]
             return "\n".join(lines + ([brought] if brought else []))
@@ -5095,7 +5821,7 @@ class MnemosRuntime:
                 engram = self._restore_faded(engram)
             quiet = engram.state == "dormant"
             kind = "Lesson" if {"lesson", "distilled"} & set(engram.tags or []) else "Memory"
-            lines = [f"{kind} {note_id}, {_age_text(engram.created_at)}:", engram.content]
+            lines = [f"{kind} {note_id}, {_age_text(engram.created_at)}{origin_suffix({'origin': engram.origin})}:", engram.content]
             if engram.impact and engram.impact != engram.content:
                 lines.append(f"What it changed: {engram.impact}")
             if faded:
@@ -5133,7 +5859,7 @@ class MnemosRuntime:
         reader, session = self.author_model(), harness_session()
         entry = self._store.get_journal_entry(entry_id, **scope)
         if entry is not None:
-            label, whose = whose_handoff(_signed_row(entry), reader, session)
+            label, whose = whose_handoff(_signed_row(entry), reader, session, self._names())
             lines = [f"Journal entry ({entry['written']}), {label}:", entry["text"]]
             if entry["mood"]:
                 lines.append(f"Mood: {entry['mood']}")
@@ -5148,7 +5874,7 @@ class MnemosRuntime:
             if note["in_reply_to"]:
                 lines.append(f"It answers note {note['in_reply_to']}.")
             return "\n".join(lines)
-        label, whose = whose_handoff(_signed_row(note), reader, session)
+        label, whose = whose_handoff(_signed_row(note), reader, session, self._names())
         lines = [f"Note to the person ({note['kind']}), {label}:", note["text"]]
         if whose != "own":
             lines.append(COLLEAGUE_LINE)
@@ -5431,10 +6157,11 @@ class MnemosRuntime:
             from . import shared_memory
             if self._trace is not None:
                 self._trace["shared"] = True
-            return shared_memory.capture(
-                content, context=context, agent_id=self.scope.agent_id,
-                model=shared_memory.author_model(self, signed_as), standing=standing,
-            )
+            with bind_origin(self._entry_origin()):
+                return shared_memory.capture(
+                    content, context=context, agent_id=self.scope.agent_id,
+                    model=shared_memory.author_model(self, signed_as), standing=standing,
+                )
 
         if author_kind not in ("agent", "person"):
             raise ValueError(f"author_kind must be 'agent' or 'person', not {author_kind!r}")
@@ -5598,12 +6325,32 @@ class MnemosRuntime:
         shared = shared_memory.recall(query, agent_id=self.scope.agent_id, session=harness_session())
         return own + "\n\n" + shared if shared else own
 
+    @_traced("cue")
+    def _recall_cued(
+        self, query: str, max_results: int = RECALL_RESULTS, reinforce: bool = True,
+        *, still_current: Callable[[], bool] | None = None,
+    ) -> str:
+        """What a host brings up by itself with a person's message
+        (``_recall_own``), noted as the cue: one ``memory_trace`` row with the
+        ids it brought and none of the message's words, so the notebook's mind
+        lights as it comes. Only in a conversation: a run nobody is in calls
+        ``_recall_own`` itself, a look that leaves nothing."""
+        try:
+            return self._recall_own(
+                query, max_results=max_results, reinforce=reinforce, still_current=still_current,
+            )
+        finally:
+            if still_current is not None and not still_current() and self._trace is not None:
+                self._trace["discard"] = True
+
     def _recall_own(
         self,
         query: str,
         max_results: int = RECALL_RESULTS,
         include_archived: bool = False,
         standing: bool = False,
+        reinforce: bool = True,
+        *, still_current: Callable[[], bool] | None = None,
     ) -> str:
         """Recall what memory holds for ``query``: the memories, lessons,
         handoffs and journal entries it finds, by their words and by their
@@ -5638,8 +6385,13 @@ class MnemosRuntime:
 
         With ``standing``, every memory marked standing in this scope comes
         back instead, however many: see ``_recall_standing``.
+
+        ``reinforce=False`` is a look that changes nothing: what comes back is
+        not strengthened, linked or woken (what a host brings by itself to a
+        run nobody is in). The agent's own recall is a use, and reinforces.
         """
 
+        self.last_recall_rows = 0
         if standing:
             self._ensure_init()
             return self._recall_standing(query)
@@ -5648,15 +6400,21 @@ class MnemosRuntime:
 
         self._ensure_init()
         assert self._store is not None
+        if still_current is not None and not still_current():
+            return ""
 
         # The packet cuts long notes and shows each one's id. Recalling that
-        # id returns the note whole.
-        whole = self._recall_by_id(query.strip())
+        # id returns the note whole (and reinforces it: a look that changes
+        # nothing searches for the words instead).
+        whole = self._recall_by_id(query.strip()) if reinforce else ""
         if whole:
             self._traced_read(query.strip())
+            self.last_recall_rows = 1
             return whole
 
         found = self._recall_rows(query, max_results)
+        if still_current is not None and not still_current():
+            return ""
         memories = [result for result in found if result.engram is not None]
         handoffs = [
             result for result in found
@@ -5680,6 +6438,9 @@ class MnemosRuntime:
                 "No relevant continuity found, in memory or in the archive."
                 if include_archived else "No relevant continuity found."
             )
+            # Nothing found by words alone is not nothing there: an empty
+            # answer says so whenever meaning search is off, set up or not.
+            words_only = words_only or words_only_empty_line(self._meaning_off())
             return f"{said}\n{words_only}" if words_only else said
 
         self._traced_read(*(result.item_id for result in found))
@@ -5695,12 +6456,13 @@ class MnemosRuntime:
         reader, session = (
             (self.author_model(), self._note_session()) if handoffs or journal else ("", "")
         )
+        names = self._names() if handoffs or journal else {}
         if handoffs:
             lines.extend(["", "Handoffs:"])
-            lines.extend(_format_handoff(result, reader, session, query) for result in handoffs)
+            lines.extend(_format_handoff(result, reader, session, query, names) for result in handoffs)
         if journal:
             lines.extend(["", "Journal:"])
-            lines.extend(_format_journal(result, reader, session, query) for result in journal)
+            lines.extend(_format_journal(result, reader, session, query, names) for result in journal)
         if notes:
             lines.extend(["", "Notes:"])
             lines.extend(_format_note(result, query) for result in notes)
@@ -5731,7 +6493,9 @@ class MnemosRuntime:
         # LINKED_TOGETHER memories are linked to each other. What came back
         # from the archive comes last, so it is linked with what recall found
         # beside it while it is among those.
-        self._reinforce_returned(query, returned)
+        if reinforce and (still_current is None or still_current()):
+            self._reinforce_returned(query, returned)
+        self.last_recall_rows = len(found) + len(faded)
         return "\n".join(lines)
 
     def _recall_rows(self, query: str, max_results: int) -> list[RetrievalResult]:
@@ -5822,6 +6586,7 @@ class MnemosRuntime:
                 "entry_kind": "journal",
                 "author_model": entry["model_id"],
                 "author_session": entry["session_id"],
+                "origin_json": entry.get("origin_json", "{}"),
                 "created_at": entry["created_at"],
                 "written": entry["written"],
                 "mood": entry["mood"],
@@ -5900,7 +6665,8 @@ class MnemosRuntime:
             quiet = " It has gone quiet." if row["state"] == "dormant" else ""
             lines.append(f"- {standing_words(row['content'])}")
             lines.append(
-                f"  id={row['id']} marked {_mark_signature(row['standing_by'], row['standing_at'])}.{quiet}"
+                f"  id={row['id']} marked {_mark_signature(row['standing_by'], row['standing_at'])}"
+                f"{origin_suffix(row)}.{quiet}"
             )
         self._traced_read(*(row["id"] for row in rows))
         return "\n".join(lines)
@@ -5918,6 +6684,19 @@ class MnemosRuntime:
             "person_id": self.scope.person_id,
             "project_scope": self.scope.project_scope,
         }
+
+    def _entry_origin(self) -> dict[str, str]:
+        """Resolve source provenance without initializing the runtime."""
+        origin = current_origin()
+        if origin.get("thread_id"):
+            if self._store is not None:
+                return self._store.entry_origin(**self._scope_args())
+            try:
+                with closing(ReadOnlyEngramStore(self.db_path)) as source:
+                    return source.entry_origin(**self._scope_args())
+            except (OSError, sqlite3.Error):
+                pass
+        return origin
 
     def _latest(self, pair_id: str) -> str:
         """The id a line of corrections has reached from ``pair_id``: the
@@ -6497,7 +7276,7 @@ class MnemosRuntime:
                 f"Nothing was changed: this belief is {display_name(belief.author_model)}'s, and your "
                 "correction isn't signed. Pass signed_as with your exact model id."
             )
-        if belief.author_model and not same_mind(author, belief.author_model):
+        if belief.author_model and not same_mind(author, belief.author_model, self._names()):
             return (
                 f"This belief is {display_name(belief.author_model)}'s to keep, retire or rewrite, "
                 "not yours. Nothing was changed."
@@ -6597,13 +7376,15 @@ class MnemosRuntime:
         """
 
         from . import shared_memory
-        if target_id.strip().startswith(shared_memory.PREFIX):
+        target_id = _id_named(target_id)
+        if target_id.startswith(shared_memory.PREFIX):
             if self._trace is not None:
                 self._trace["shared"] = True
-            return shared_memory.correct(
-                target_id.strip(), correction, action=(action or "update").strip().lower(),
-                agent_id=self.scope.agent_id, model=shared_memory.author_model(self, signed_as),
-            )
+            with bind_origin(self._entry_origin()):
+                return shared_memory.correct(
+                    target_id, correction, action=(action or "update").strip().lower(),
+                    agent_id=self.scope.agent_id, model=shared_memory.author_model(self, signed_as),
+                )
 
         action = (action or "").strip().lower() or "update"
         forget = action in _FORGET_ACTIONS
@@ -6618,7 +7399,7 @@ class MnemosRuntime:
         session = harness_session()
         self._traced_author(corrector)
         signing = {"corrector": corrector, "session": session}
-        target = target_id.strip()
+        target = target_id
         # Code older than the store records the agent's words and applies no
         # rules: a correction still retires what it names and writes its
         # replacement, without links to other memories, lineage, versions or
@@ -6691,6 +7472,16 @@ class MnemosRuntime:
                 if followed:
                     lines.insert(1, followed)
                 return "\n".join(lines + result["lines"])
+            if not query.strip():
+                # An id that names nothing here changes nothing, and nothing is
+                # kept in its place. It used to fall through to what a call with
+                # no id does: the correction was captured as a new memory, with
+                # no word that the id was unknown, so the one it meant to
+                # replace stayed in use beside it, saying the old thing.
+                return (
+                    f"Nothing was {'archived' if forget else 'changed'}: no memory or note here "
+                    f"has the id {target}. Recall shows each one's id; or give a query that names it."
+                )
 
         search_text = query.strip() or correction.strip()
         query_text = query.strip()
@@ -6795,7 +7586,9 @@ class MnemosRuntime:
 
         captured = self.capture(
             correction.strip(),
-            context=f"Correction supplied through mnemos_correct. Prior query: {query.strip()}",
+            # Kept with the memory's words, so with no query it names none.
+            context="Correction supplied through mnemos_correct."
+            + (f" Prior query: {query_text}" if query_text else ""),
             importance="high",
             impact=impact,
             signed_as=signed_as,
@@ -6990,6 +7783,17 @@ class MnemosRuntime:
                 f"Completed: {completed}",
                 f"Code: version {MAINTENANCE_CODE_VERSION}; the store needs {store_minimum} or newer",
                 "Passes: none",
+            ])
+
+        if auto and self._upkeep_waits:
+            # Recall's index catches up all the same, so what this call kept
+            # can be found by meaning: the call's own work, not the cycle's.
+            return "\n".join([
+                "Requested: standard",
+                "Cycle: skipped",
+                "Completed: no maintenance in a run nobody is in; it waits for a conversation",
+                "Passes: none",
+                *_index_lines(self._index_for_recall(AUTO_INDEX_BUDGET)),
             ])
 
         if auto and not requested_deep and self._maintains_later():
@@ -7675,22 +8479,28 @@ class MnemosRuntime:
             # The memory holds the note's words, so it keeps the note's
             # author and signature: only the agent's notes get here, and one
             # of any other kind would not be claimed for the agent.
-            engram = self._encoder.encode(
-                content=entry["content"],
-                kind="semantic",
-                tags=["continuity", "promoted", *entry.get("tags", [])],
-                source=SourceType.BACKGROUND,
-                agent_id=self.scope.agent_id,
-                person_id=self.scope.person_id,
-                project_scope=self.scope.project_scope,
-                override_confidence=float(entry["confidence"]),
-                skip_surprise_detection=True,
-                author_kind={"agent": "agent", "system": "system"}.get(
-                    entry.get("authored_by") or "", "unknown"
-                ),
-                author_model=entry.get("author_model") or "",
-                author_session=entry.get("author_session") or "",
-            )
+            # Preserve gaps in the historical snapshot too: neither today's
+            # hook registration nor the maintaining task is evidence for them.
+            with bind_origin({}):
+                engram = self._encoder.prepare(
+                    content=entry["content"],
+                    kind="semantic",
+                    tags=["continuity", "promoted", *entry.get("tags", [])],
+                    source=SourceType.BACKGROUND,
+                    agent_id=self.scope.agent_id,
+                    person_id=self.scope.person_id,
+                    project_scope=self.scope.project_scope,
+                    override_confidence=float(entry["confidence"]),
+                    skip_surprise_detection=True,
+                    author_kind={"agent": "agent", "system": "system"}.get(
+                        entry.get("authored_by") or "", "unknown"
+                    ),
+                    author_model=entry.get("author_model") or "",
+                    author_session=entry.get("author_session") or "",
+                )
+                engram.origin = stored_origin(entry)
+                self._store.save_engram(engram)
+                self._encoder.finish(engram)
             self._traced_write(engram.id)
             self._store.mark_hypomnema_promoted(entry["id"], engram.id)
             said["memory_id"] = engram.id
@@ -7862,7 +8672,7 @@ def _format_continuity(entry: dict[str, Any], query: str) -> str:
     return (
         f"- [{'words: ' + ', '.join(words) if words else 'words'}] {_row_words(entry['content'], query)}\n"
         f"  id={entry['id']} domain={entry['domain']} confidence={entry['confidence']:.2f} "
-        f"{note_signature(entry)}"
+        f"{note_signature(entry)}{origin_suffix(entry)}"
     )
 
 
@@ -8034,14 +8844,14 @@ def _format_memory(result: Any, query: str = "") -> str:
     # a tool's words say so too, as a lesson drawn from them does.
     whose = ""
     if getattr(engram, "author_kind", "") == "person":
-        name = " ".join(os.environ.get("MNEMOS_PERSON_NAME", "").split())
+        name = " ".join(named_in_the_environment("MNEMOS_PERSON_NAME").split())
         whose = f"; in {name}'s words" if name else "; in the person's words"
     elif getattr(engram, "author_kind", "") == "tool":
         whose = "; from a tool, not yours"
     return (
         f"- {how_found(result)} {_row_words(engram.content or engram.impact or '', query, MEMORY_ROW_CHARS)}\n"
         f"  id={engram.id} kind={engram.kind} confidence={engram.source.confidence:.2f}"
-        f"{_kept(engram)}{quiet}{whose}"
+        f"{_kept(engram)}{quiet}{whose}{origin_suffix({'origin': engram.origin})}"
     )
 
 
@@ -8058,12 +8868,14 @@ def _kept(engram: Any) -> str:
     return f"; kept {day}" if day else ""
 
 
-def _format_handoff(result: Any, reader: str, session: str, query: str = "") -> str:
+def _format_handoff(
+    result: Any, reader: str, session: str, query: str = "", names: dict[str, str] | None = None,
+) -> str:
     """A handoff recall found: its own words, whether it is still in use,
     when it was left, and whose it is to this reader (as the packet says it:
     yours, a colleague's, or unsigned)."""
     note = result.note or {}
-    label, _whose = whose_handoff(note, reader, session)
+    label, _whose = whose_handoff(note, reader, session, names)
     retired = handoff_retirement(note)
     if retired == "superseded":
         # Its session's newest, yet replaced: the one that replaced it is gone.
@@ -8109,7 +8921,7 @@ def _format_note(result: Any, query: str = "") -> str:
     return (
         f"- {how_found(result)} {_row_words(note.get('content') or '', query)}\n"
         f"  id={note.get('id')} kind={kind} {note_signature(note)}, "
-        f"{_age_text(note.get('created_at') or '')}"
+        f"{_age_text(note.get('created_at') or '')}{origin_suffix(note)}"
     )
 
 
@@ -8122,7 +8934,7 @@ def current_hour() -> str:
     the hour it was written in; nothing else is, since only the environment
     can say.
     """
-    return " ".join(os.environ.get("MNEMOS_HOUR_ID", "").split())[:128]
+    return " ".join(named_in_the_environment("MNEMOS_HOUR_ID").split())[:128]
 
 
 def utc_iso(value: Any) -> str | None:
@@ -8140,6 +8952,29 @@ def utc_iso(value: Any) -> str | None:
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=timezone.utc)
     return moment.astimezone(timezone.utc).isoformat()
+
+
+def _local(created_at: Any) -> datetime | None:
+    """A stored time (UTC, ISO 8601) by this machine's clock, or None."""
+    try:
+        moment = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone()
+
+
+def _local_day(created_at: Any) -> Any:
+    """The day a stored time falls on by this machine's clock, or None."""
+    moment = _local(created_at)
+    return moment.date() if moment else None
+
+
+def _local_time(created_at: Any) -> str:
+    """A stored time as ``2026-11-23 22:30 PST``, by this machine's clock."""
+    moment = _local(created_at)
+    return moment.strftime("%Y-%m-%d %H:%M %Z").strip() if moment else str(created_at)
 
 
 def journal_entry_view(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -8201,14 +9036,17 @@ def _signed_row(row: Mapping[str, Any]) -> dict[str, Any]:
         "author_model": row.get("model_id") or row.get("author_model") or "",
         "author_session": row.get("session_id") or row.get("author_session") or "",
         "created_at": row.get("created_at") or "",
+        "origin": stored_origin(row),
     }
 
 
-def _format_journal(result: Any, reader: str, session: str, query: str = "") -> str:
+def _format_journal(
+    result: Any, reader: str, session: str, query: str = "", names: dict[str, str] | None = None,
+) -> str:
     """A journal entry recall found, marked as journal: its own words, when and
     how it was written, and whose it is to this reader (as a handoff says it)."""
     entry = result.note or {}
-    label, _whose = whose_handoff(_signed_row(entry), reader, session)
+    label, _whose = whose_handoff(_signed_row(entry), reader, session, names)
     return (
         f"- {how_found(result)} {_row_words(entry.get('content') or '', query)}\n"
         f"  id={entry.get('id')} kind=journal; written {_local_day(entry.get('created_at'))} "
@@ -8221,7 +9059,7 @@ def _format_archived(engram: Engram, query: str = "") -> str:
     resonance never reaches the archive; the query named it."""
     return (
         f"- {_row_words(engram.content or engram.impact or '', query, MEMORY_ROW_CHARS)}\n"
-        f"  id={engram.id} kind={engram.kind} confidence={engram.source.confidence:.2f}{_kept(engram)}"
+        f"  id={engram.id} kind={engram.kind} confidence={engram.source.confidence:.2f}{_kept(engram)}{origin_suffix({'origin': engram.origin})}"
     )
 
 

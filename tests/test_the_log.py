@@ -193,6 +193,45 @@ def test_the_export_carries_the_minds_days(mind):
     assert life["memory"]["version"] == memories["version"]
 
 
+def test_codex_export_reads_completed_tool_calls_and_closing_words(mind):
+    ids = mind["ids"]
+    folder = Path.home() / ".mnemos" / "hours" / AGENT / HOUR
+    call = {
+        "id": "item-1", "type": "mcp_tool_call", "server": "mnemos",
+        "tool": "mnemos_recall", "arguments": {"query": ids[0]},
+        "result": {"content": [{"type": "text", "text": f"found [{ids[2]}]"}],
+                   "structured_content": {"memory": ids[1]}},
+        "error": None, "status": "completed",
+    }
+    events = [
+        {"type": "item.started", "item": {**call, "status": "in_progress", "result": None}},
+        {"type": "item.completed", "item": call},
+        {"type": "item.completed", "item": call},
+        {"type": "item.completed", "item": {
+            **call, "id": "failed", "status": "failed", "result": None,
+            "arguments": {"query": "engram_" + "0" * 26},
+            "error": {"message": "The tool call was denied."},
+        }},
+        {"type": "item.started", "item": {
+            **call, "id": "pending", "status": "in_progress", "result": None,
+            "arguments": {"query": "engram_" + "1" * 26},
+        }},
+        {"type": "item.completed", "item": None},
+        {"type": "item.completed", "item": {
+            "id": "final", "type": "agent_message", "text": "The dream checked its memory.",
+        }},
+        {"type": "turn.completed", "usage": {"input_tokens": 10, "output_tokens": 5}},
+    ]
+    (folder / "stream.jsonl").write_text("\n".join(json.dumps(event) for event in events))
+    before = digest(store_path())
+
+    [hour] = Exporter.for_scope(agent_id=AGENT).export()[0]["hours"]
+
+    assert hour["trail"] == {"woke": [], "waiting": [ids[0]], "reached": [ids[0], ids[2], ids[1]]}
+    assert hour["said"] == "The dream checked its memory."
+    assert digest(store_path()) == before
+
+
 def test_the_memories_version_changes_only_with_the_memories(mind):
     exporter = Exporter.for_scope(agent_id=AGENT)
     first = exporter.export()[1]["version"]
@@ -210,6 +249,88 @@ def test_the_persons_name_comes_from_the_flag_or_the_environment(mind, monkeypat
     monkeypatch.setenv("MNEMOS_PERSON_NAME", "  Sam  ")
     assert Exporter.for_scope(agent_id=AGENT).export()[0]["identity"]["person"] == "Sam"
     assert Exporter.for_scope(agent_id=AGENT, person="Riley").export()[0]["identity"]["person"] == "Riley"
+
+
+def test_a_mind_the_human_named_is_called_by_its_name_and_its_signed_memories_are_its_own():
+    """A persona the human named Rowan, running on a vendor model: it
+    introduces itself with the model's id and its name, and signs with the
+    name. The page is titled Rowan, and the name goes to the page so its
+    memories signed Rowan read as its own, not a colleague's. Introducing
+    itself again without a name keeps it."""
+    rt = runtime()
+    try:
+        rt.introduce("gpt-5.1", agent_name="Rowan")
+        rt.capture("The garden gate sticks after rain.", signed_as="Rowan")
+        rt.introduce("gpt-5.1")
+    finally:
+        rt.close()
+
+    life, memories = Exporter.for_scope(agent_id=AGENT).export()
+
+    who = life["identity"]
+    assert (who["name"], who["agentName"], who["model"]) == ("Rowan", "Rowan", "gpt-5.1")
+    assert [m["model"] for m in memories["memories"]] == ["Rowan"]
+
+
+def test_a_name_another_model_line_gave_itself_is_not_this_ones():
+    """Another line introducing itself with no name clears the name (as it
+    always has), and the page goes back to the model's name."""
+    rt = runtime()
+    try:
+        rt.introduce("gpt-5.1", agent_name="Rowan")
+        rt.introduce(OPUS)
+    finally:
+        rt.close()
+    who = Exporter.for_scope(agent_id=AGENT).export()[0]["identity"]
+    assert (who["name"], who["agentName"]) == ("Opus 5.5", "")
+
+
+def test_with_the_operators_model_set_the_page_reads_the_model_that_signs(monkeypatch):
+    """MNEMOS_AGENT_MODEL signs every write, whatever the agent declares, so
+    the introduction stores it for the page, not the declared id: else every
+    memory would read as a colleague's."""
+    monkeypatch.setenv("MNEMOS_AGENT_MODEL", "gpt-5.1")
+    rt = runtime()
+    try:
+        rt.introduce("Rowan", agent_name="Rowan")
+        rt.capture("The ferry runs late on Sundays.")
+        assert rt._get_meta("agent_model") == "gpt-5.1"
+    finally:
+        rt.close()
+
+    life, memories = Exporter.for_scope(agent_id=AGENT).export()
+
+    who = life["identity"]
+    assert (who["name"], who["agentName"], who["model"]) == ("Rowan", "Rowan", "gpt-5.1")
+    assert [m["model"] for m in memories["memories"]] == ["gpt-5.1"]
+
+
+def test_an_hour_says_nothing_was_kept_only_when_its_guard_fired(mind):
+    """The page says an hour's words were set aside only when the hour's own
+    record says so, never from whose model the hour ran as: an hour that ran
+    as another model than the one that last introduced itself, and was kept,
+    is not ``guarded``."""
+    hours = Path.home() / ".mnemos" / "hours" / AGENT
+    now = datetime.now(timezone.utc).isoformat()
+    with (hours / "hours.jsonl").open("a") as records:
+        for record in (
+            {"id": "01K6WQKEPTSONNET0000000001", "kind": "mine", "started_at": now, "ended_at": now,
+             "model": "claude-sonnet-5", "status": "done", "reason": "", "store": "live"},
+            {"id": "01K6WQGUARDED0000000000001", "kind": "mine", "started_at": now, "ended_at": now,
+             "model": "claude-haiku-5", "status": "skipped", "store": "live",
+             "reason": "The hour ran as claude-haiku-5, not claude-opus-5-5, so nothing it wrote was kept.",
+             "discarded_ids": []},
+            {"id": "01K6WQBUSY0000000000000001", "kind": "mine", "started_at": now, "ended_at": now,
+             "status": "skipped", "reason": "Another hour is running.", "store": "live"},
+        ):
+            records.write(json.dumps(record) + "\n")
+
+    life = Exporter.for_scope(agent_id=AGENT).export()[0]
+
+    guarded = {hour["id"]: hour["guarded"] for hour in life["hours"]}
+    assert guarded == {"01K6WQBUSY0000000000000001": False, "01K6WQGUARDED0000000000001": True,
+                       "01K6WQKEPTSONNET0000000001": False, HOUR: False}
+    assert log_export.guarded({"status": "done", "discarded_ids": ["journal_x"]})
 
 
 def test_a_practice_hour_is_read_from_its_copy(mind, monkeypatch):
@@ -812,8 +933,9 @@ def test_inside_hermes_the_page_changes_nothing_that_is_claude_codes(mind, jev_u
     """Hermes's plugin rules: a plugin uses no other program's sign-in and keeps
     no key of its own outside Hermes. The quiet hours run `claude -p` on the
     person's own Claude account from the system's scheduler, and Jev's key is a
-    file, so the page an agent opens inside Hermes changes neither: both are
-    Claude Code's, and set there."""
+    file, so the page an agent opens inside Hermes changes neither: Jev is
+    Claude Code's, and set there, and inside Hermes the quiet hours are
+    Hermes's own scheduled jobs, changed by asking the agent (QH-4)."""
     from mnemos import cli, llm
 
     asked = []
@@ -825,7 +947,7 @@ def test_inside_hermes_the_page_changes_nothing_that_is_claude_codes(mind, jev_u
     with serving(Exporter.for_scope(agent_id=AGENT, person="Riley")) as server:
         for request in ({"command": "hours", "on": True, "mine": "07:15"}, {"command": "hours", "on": False}):
             status, answer = post(server, request)
-            assert status == 400 and "Claude Code" in answer["error"], (request, answer)
+            assert status == 400 and "Hermes's own scheduled jobs" in answer["error"], (request, answer)
         for request in ({"command": "jev", "key": "ts_other_key"}, {"command": "jev", "on": True},
                         {"command": "jev", "on": False}, {"command": "jev", "remove_key": True}):
             status, answer = post(server, request)

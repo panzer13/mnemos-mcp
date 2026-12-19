@@ -19,7 +19,7 @@ SCOPE = {'agent_id': 'claude-code', 'person_id': 'user', 'project_scope': 'globa
 ROOT = Path(__file__).resolve().parents[1]
 RECORD_KEYS = ['id', 'kind', 'started_at', 'ended_at', 'model', 'status', 'reason',
                'tokens', 'journal_ids', 'note_ids', 'store', 'session_id', 'since',
-               'waiting', 'discarded_ids']
+               'waiting', 'discarded_ids', 'online']
 
 
 @pytest.fixture(autouse=True)
@@ -90,7 +90,8 @@ def test_dry_run_prints_words_and_whats_waiting(db, home):
     assert 'Captures since' not in printed
     handoff = rows(db, "SELECT id FROM hypomnema_entries WHERE entry_kind='handoff'")[0]
     assert f"[{handoff['id']}]" in record['prompt']
-    assert record['prompt'].startswith('My own words.\n\n---\n\n')
+    # After its own words, the line saying it can't go online (QH-2).
+    assert record['prompt'].startswith('My own words.\n\n' + life.OFFLINE_LINE + '\n\n---\n\n')
     assert '--fallback-model' not in printed
     assert not life.hours_dir('claude-code').exists()
 
@@ -190,6 +191,53 @@ def test_command_line_and_fences(db, home, tmp_path, kind):
     assert mcp['env']['MNEMOS_HOUR_ID'] == record['id']
 
 
+def dry_run_mcp(db):
+    out = io.StringIO()
+    run(db, dry_run=True, out=out)
+    printed = out.getvalue()
+    block = printed.split('── mcp.json ──\n', 1)[1].split('\n\n── settings.json ──', 1)[0]
+    return json.loads(block)['mcpServers']['mnemos']
+
+
+def test_the_hours_server_is_given_who_signs(db, monkeypatch):
+    """An MCP client starts the hour's memory server with a small environment
+    and the "env" its mcp.json gives, so MNEMOS_AGENT_MODEL set for the
+    `mnemos life` run never reached it: the hour's unsigned writes were signed
+    by whatever else resolved. Mnemos's own settings the server reads go to
+    it by name; keys, and what its arguments already say, never do."""
+    for name in ('MNEMOS_SHARED_MEMORY', 'MNEMOS_SHARED_MEMORY_DB'):
+        monkeypatch.delenv(name, raising=False)
+    settings = {
+        'MNEMOS_AGENT_MODEL': 'deepseek-v4.1-flash',
+        'MNEMOS_PERSON_NAME': 'Ada',
+        'MNEMOS_SHARED_MEMORY': 'off',
+        'MNEMOS_EMBEDDING_PROVIDER': 'local',
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    kept_out = {
+        'GEMINI_API_KEY': 'secret', 'ANTHROPIC_API_KEY': 'secret', 'MNEMOS_JEV_KEY_FILE': '/k',
+        'MNEMOS_DB_PATH': '/elsewhere.db', 'MNEMOS_AGENT_ID': 'someone-else',
+        'MNEMOS_PERSON_ID': 'other', 'MNEMOS_PROJECT_SCOPE': 'other',
+        'MNEMOS_HOUR_MODEL': 'claude-opus-5-5', 'MNEMOS_HOUR_MINUTES': '5',
+        'MNEMOS_EMBEDDING_MODEL': '  ',
+    }
+    for name, value in kept_out.items():
+        monkeypatch.setenv(name, value)
+    mcp = dry_run_mcp(db)
+    assert mcp['env'] == {'MNEMOS_HOUR_ID': 'dry-run', **settings}
+    args = mcp['args']
+    assert args[args.index('--db-path') + 1] == str(db)
+    assert args[args.index('--agent-id') + 1] == 'claude-code'
+
+
+def test_the_hours_server_env_is_only_the_hour_when_nothing_is_set(db, monkeypatch):
+    from mnemos.life import HOUR_SERVER_ENV
+    for name in HOUR_SERVER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    assert dry_run_mcp(db)['env'] == {'MNEMOS_HOUR_ID': 'dry-run'}
+
+
 def guard(db, home, monkeypatch, scenario):
     monkeypatch.setenv('FAKE_CLAUDE_SCENARIO', scenario)
     start = time.monotonic()
@@ -208,6 +256,93 @@ def test_guard_at_init_keeps_nothing(db, home, monkeypatch):
 
 def test_guard_mid_hour_keeps_nothing(db, home, monkeypatch):
     guard(db, home, monkeypatch, 'wrong_model_mid')
+
+
+@pytest.mark.parametrize('configured, seen', [
+    ('ollama-cloud/deepseek-v4.1-flash-subscription', 'deepseek-v4.1-flash'),
+    ('ollama-cloud/deepseek-v4.1-flash-subscription', 'ollama-cloud/deepseek-v4.1-flash'),
+    ('ollama-cloud/deepseek-v4.1-flash', 'deepseek-v4.1-flash-subscription'),
+    ('deepseek-v4.1-flash', 'ollama-cloud/deepseek-v4.1-flash-subscription'),
+    ('anthropic/claude-opus-5-5', 'claude-opus-5-5'),
+    ('claude-opus-5-5', 'claude-opus-5-5'),
+    ('DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash'),
+    # Claude Code's own names, which it reports by the model's id.
+    ('opus', 'claude-opus-5-5'),
+    ('sonnet', 'claude-sonnet-5-5-20261001'),
+    ('opus', 'anthropic/claude-opus-5-5'),
+    ('best', 'claude-fable-5-2'),
+    # A longer context asked for, and the model reporting itself without it.
+    ('claude-opus-5-5[1m]', 'claude-opus-5-5'),
+    ('opus[1m]', 'claude-opus-5-5'),
+])
+def test_the_guard_knows_a_gateways_name_for_the_same_model(configured, seen):
+    from mnemos.life import _same_model
+    assert _same_model(configured, seen)
+
+
+@pytest.mark.parametrize('configured, seen', [
+    ('deepseek-v4.1-flash', 'deepseek-v4.1'),
+    ('deepseek-v4.1', 'deepseek-v4.1-flash'),
+    ('ollama-cloud/deepseek-v4.1-flash-subscription', 'deepseek-v4.1'),
+    ('deepseek-v4', 'deepseek-v3'),
+    ('claude-opus-5-5', 'claude-sonnet-5-5'),
+    ('claude-opus-5-5', 'claude-opus-6'),
+    ('claude-opus-5-5', 'claude-opus-5-5-20260101'),
+    ('x/foo', 'y/bar'),
+    ('x/foo', 'y/foo'),
+    ('foo-subscription', 'bar-subscription'),
+    ('ollama-cloud/deepseek-v4.1-flash-subscription', 'subscription'),
+    ('ollama-cloud/deepseek-v4.1-flash-subscription', ''),
+    ('deepseek-v4.1-flash', 'deepseek-v4.1-flash-pro'),
+    ('opus', 'claude-sonnet-5-5'),
+    ('opus', 'claude-opusx'),
+    ('sonnet', 'deepseek-v4.1-flash'),
+    ('best', 'gpt-5'),
+    ('claude-opus-5-5[1m]', 'claude-sonnet-5-5'),
+])
+def test_the_guard_still_refuses_a_different_model(configured, seen):
+    from mnemos.life import _same_model
+    assert not _same_model(configured, seen)
+
+
+def test_an_hour_cannot_read_the_settings_its_endpoints_key_is_kept_in(tmp_path):
+    """The hour's claude process is given the endpoint's key and its shell
+    never is; nor may the agent read it from the Claude Code settings it came
+    from: ~/.claude's, or those of the Claude login the hours use."""
+    from mnemos.life import _files_and_command
+
+    login = tmp_path / 'login'
+    scope = {'agent_id': 'nova', 'person_id': 'user', 'project_scope': 'global'}
+    _, settings, _ = _files_and_command(
+        'mine', 'h1', tmp_path / 'hour', tmp_path / 'nova.db', scope,
+        '/opt/fake/claude', '/opt/fake/mnemos', environ={}, config_dir=str(login))
+    deny = settings['permissions']['deny']
+    for path in (Path.home() / '.claude/settings.json', Path.home() / '.claude/settings.local.json',
+                 login / 'settings.json', login / 'settings.local.json'):
+        assert f'Read(/{path})' in deny, path
+
+
+def test_an_hour_through_a_gateway_keeps_what_it_wrote(db, monkeypatch):
+    """A user's hour ran through a model gateway: asked for
+    ``ollama-cloud/deepseek-v4.1-flash-subscription``, the harness reported
+    ``deepseek-v4.1-flash`` (the same model), and the guard stopped the hour
+    and threw away its writes as another model's."""
+    monkeypatch.setenv('MNEMOS_HOUR_MODEL', 'ollama-cloud/deepseek-v4.1-flash-subscription')
+    monkeypatch.setenv('FAKE_CLAUDE_REPORTS', 'deepseek-v4.1-flash')
+    record = run(db)
+    assert record['status'] == 'done', record
+    assert record['discarded_ids'] == []
+    assert record['journal_ids'] == [rows(db, 'SELECT id FROM journal_entries')[0]['id']]
+
+
+def test_a_look_alike_through_a_gateway_is_still_stopped(db, monkeypatch):
+    monkeypatch.setenv('MNEMOS_HOUR_MODEL', 'ollama-cloud/deepseek-v4.1-flash-subscription')
+    monkeypatch.setenv('FAKE_CLAUDE_REPORTS', 'deepseek-v4.1')
+    record = run(db)
+    assert record['status'] == 'skipped', record
+    assert record['reason'].startswith('The hour ran as deepseek-v4.1, not ')
+    assert record['journal_ids'] == []
+    assert not rows(db, 'SELECT id FROM journal_entries WHERE hour_id=?', (record['id'],))
 
 
 def test_token_ceiling_stops_the_hour(db, monkeypatch):
@@ -606,20 +741,10 @@ def test_the_hour_is_its_memorys_own_model(db, home, tmp_path):
     assert argv[argv.index('--model') + 1] == 'claude-sonnet-5-5'
 
 
-def test_a_memory_of_another_kind_of_model_has_no_hour(db, home, tmp_path):
-    signed_work(db, 'gpt-6-sol')
-
-    record = run(db)
-
-    assert record['status'] == 'skipped'
-    assert 'run Claude' in record['reason'] and 'gpt-6-sol' in record['reason']
-    assert not (tmp_path / 'fake.json').exists()
-
-
 def test_a_memory_with_nothing_signed_wakes_the_default(db):
     from mnemos import life
 
-    assert life.hour_model(db, SCOPE) == (life.HOUR_MODEL, '')
+    assert life.hour_mind(db, SCOPE) == (life.HOUR_MODEL, life.HOUR_MODEL)
 
 
 def test_the_person_chooses_the_hours_model(db, monkeypatch):
@@ -627,5 +752,5 @@ def test_the_person_chooses_the_hours_model(db, monkeypatch):
     signed_work(db, 'claude-opus-5-5')
     monkeypatch.setenv('MNEMOS_HOUR_MODEL', 'claude-sonnet-5-5')
 
-    assert life.hour_model(db, SCOPE) == ('claude-sonnet-5-5', '')
+    assert life.hour_mind(db, SCOPE) == ('claude-sonnet-5-5', 'claude-sonnet-5-5')
 

@@ -168,14 +168,29 @@ the CLI, and every serve mode route through `resolve_scope()` or
 Scope must never be inferred from ambient state such as the working directory;
 an MCP server's cwd belongs to whichever client spawned it.
 
+Entry provenance is separate from scope (`mnemos/attribution.py`). The simple
+MCP tools bind request metadata for one call: Codex's thread ID attributes
+writes and keeps parallel handoffs separate; its session-tree ID is retained
+as metadata. Explicit project/task labels are snapshotted at creation, not
+inferred from cwd or retroactively attached to existing entries. The
+`--codex-origin` option enables desktop assignment lookup in standard Codex
+hooks; `integrations/codex_origin.py` also supports custom hook commands.
+See `docs/guide.md`.
+
 Storage is local SQLite, one file per agent by default
 (`~/.mnemos/<agent>.db`). Nothing leaves the machine unless a provider is
 configured, or the quiet hours are on: then the agent thinks over its memory
-through the person's own Claude Code, or, for another agent, in its own session
+through the person's own Claude Code, as the memory's own model of any maker
+(Claude on the person's plan, or another model through the endpoint their
+Claude Code is set to use; `hour_mind` and `endpoint_env` in
+`mnemos/life.py` and `mnemos/setup/state.py`), or through their Codex for the
+dream alone, when they chose it for that agent (`mnemos hours runner codex`;
+`codex_mind` in `mnemos/life.py`, `mnemos/codex_dream.py`), or, for another agent, in its own session
 when an hour is handed to it (`mnemos life --handoff`) or its own cron wakes it
-(`mnemos connect hermes|openclaw --hours`). Mnemos runs a quiet hour only for
-Claude Code, walled in (`mnemos/life.py`); every other agent's flags failed or
-were not shown to wall a run in (`Runner` in `mnemos/setup/harnesses.py`)
+(`mnemos connect hermes|openclaw --hours`). Mnemos runs all three quiet hours
+for Claude Code and the dream for Codex, walled in (`mnemos/life.py`); Codex's
+other two hours are handed over, and every other agent's flags failed or were
+not shown to wall a run in (`Runner` in `mnemos/setup/harnesses.py`)
 (`docs/privacy-security.md`, "Quiet Hours").
 
 ---
@@ -193,6 +208,16 @@ carry it automatically, and changes must not quietly break any of them:
 - **The cue** (`mnemos hook prompt`, Claude Code's UserPromptSubmit hook;
   `mnemos/cue.py`) checks each message the person sends and may add at most
   three memories that bear on it.
+
+All three only bring memory in: nothing is kept unless the agent keeps it. One
+more hook asks for that:
+
+- **The keep reminder** (`mnemos hook stop`, Claude Code's Stop hook;
+  `mnemos/stop.py`): once a session that did real work and kept nothing in
+  memory (no row signed with its session id, no keeping tool called in its
+  transcript), it asks the agent, as it stops, whether something is worth
+  keeping. Never while `stop_hook_active`, never twice a session (the cue's
+  per-session file), and it writes nothing to the store.
 
 Anything that runs on the read path must fail silent and must never create a
 store as a side effect of reading it.

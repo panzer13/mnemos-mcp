@@ -9,10 +9,11 @@ reads it again only then.
 Which mind: the scope the one resolver gives (``resolve_scope``: flags, then
 the environment, then ~/.mnemos/config.json, then Mnemos's defaults). The
 person's name is ``--person-name`` or MNEMOS_PERSON_NAME; with none, the page
-says "you". The mind's name comes from the model that signs its memories,
-named the way Mnemos names it (``authorship.display_name``), never from a
-store's agent_name, which is whatever the last session to introduce itself
-under this scope said.
+says "you". The mind's name is the one the human gave it, when it introduced
+itself with one (the store's agent_name, kept while the same model line goes
+on introducing itself); else the model that signs its memories, named the way
+Mnemos names it (``authorship.display_name``). A memory is the mind's own when
+its signature is that model's or that name; any other is a colleague's.
 
 What it reads, and never writes:
 
@@ -28,7 +29,7 @@ What it reads, and never writes:
 
 None of those has to exist. A store not yet made is said plainly, and a
 machine with no hours, no studio or no schedule gives empty lists, which the
-page reads as "no quiet hours yet" and "hours not scheduled".
+page reads as "no quiet hour has run yet" and "hours not scheduled".
 
 Ported from the log's first exporter, which wrote these documents to files
 every 45 seconds; here they are made on request and never leave memory.
@@ -52,8 +53,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from ..authorship import display_name
-from ..simple_scope import MnemosScope, resolve_scope
+from ..authorship import display_name, model_line
+from ..simple_scope import MnemosScope, named_in_the_environment, resolve_scope
 from ..store.sqlite_store import RETIRED_REFLECTION_KINDS
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ ON_CALENDAR = re.compile(r"^OnCalendar=\*-\*-\* (\d{1,2}):(\d{2})(?::\d{2})?\s*$
 def person_name(given: str | None = None) -> str:
     """The person's name: ``given`` (``--person-name``), else MNEMOS_PERSON_NAME,
     in one line; ``""`` when neither says."""
-    name = given if given is not None else os.environ.get("MNEMOS_PERSON_NAME", "")
+    name = given if given is not None else named_in_the_environment("MNEMOS_PERSON_NAME")
     return " ".join((name or "").split())[:80]
 
 
@@ -110,6 +111,26 @@ def inside(root: Path, path: Path) -> bool:
         return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root))
     except (OSError, ValueError):
         return False
+
+
+def studio_picture(root: Path | str, rel: str) -> str | None:
+    """The picture ``rel`` names in the studio at ``root``, as a file to read,
+    or None: only a picture (``PICTURES``), never a hidden file, only from
+    inside the studio once links are followed, and at most ``MOST_BYTES``.
+    What the page serves at ``data/studio/<rel>``, and what ``mnemos
+    interface`` gives a host in its place."""
+    if Path(rel).suffix.lower() not in PICTURES or any(part.startswith(".") for part in Path(rel).parts):
+        return None
+    studio = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(studio, rel))
+    if not path.startswith(studio + os.sep):
+        return None
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) > MOST_BYTES:
+            return None
+    except OSError:
+        return None
+    return path
 
 
 def open_read_only(path: Path) -> sqlite3.Connection:
@@ -194,14 +215,31 @@ class _Reading:
                     f"SELECT * FROM notes WHERE {clause} {where} ORDER BY created_at DESC",
                     (*scope, *params))]
 
+    def meta(self, name: str) -> str:
+        """One of this scope's introductions as the store keeps it, or ``""``."""
+        if not self.has("meta"):
+            return ""
+        key = f"simple:{self.scope.agent_id}:{self.scope.person_id}:{self.scope.project_scope}:{name}"
+        row = self.c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return (row[0] or "") if row else ""
+
+    def name(self, model: str) -> str:
+        """The name the mind was given, when it introduced itself with one and
+        that introduction is of ``model``'s line (introduce clears a name when
+        another line introduces itself without one); else ``""``."""
+        name = " ".join(self.meta("agent_name").split())
+        giver = self.meta("agent_name_model")
+        if not name or not model or not giver:
+            return ""
+        # The giver is read as a line again: one kept before every maker's
+        # versions were one mind (``gpt-5``) is read as it is now (``gpt``).
+        line = model_line(model) or model.strip().lower()
+        return name if line == (model_line(giver) or giver.strip().lower()) else ""
+
     def model(self) -> str:
         """The model that signs this mind's memories: the one that introduced
         itself under this scope, else the newest signature on its own words."""
-        model = ""
-        if self.has("meta"):
-            key = f"simple:{self.scope.agent_id}:{self.scope.person_id}:{self.scope.project_scope}:agent_model"
-            row = self.c.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
-            model = row[0] if row else ""
+        model = self.meta("agent_model")
         if not model and {"author_model", "author_kind"} <= self.columns("engrams"):
             clause, scope = self.scoped("engrams", owner="owner_agent_id")
             row = self.c.execute(
@@ -365,10 +403,34 @@ class _Reading:
                     f"FROM hypomnema_entries WHERE {clause} ORDER BY created_at DESC LIMIT 40", scope)]
 
 
+def guarded(record: dict) -> bool:
+    """Whether an hour's record says its guard fired: what it wrote was set
+    aside (``discarded_ids``), or it was skipped because it ran as another
+    model (``life._watch``: "The hour ran as X, not Y, so nothing it wrote was
+    kept.")."""
+    if record.get("discarded_ids"):
+        return True
+    reason = str(record.get("reason") or "")
+    return record.get("status") == "skipped" and reason.startswith("The hour ran as ") and "nothing it wrote was kept" in reason
+
+
 def _blocks(event: dict) -> list[dict]:
     message = event.get("message")
     content = message.get("content") if isinstance(message, dict) else None
-    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+    if isinstance(content, list):
+        return [b for b in content if isinstance(b, dict)]
+    item = event.get("item")
+    if (event.get("type") == "item.completed" and isinstance(item, dict)
+            and item.get("type") == "mcp_tool_call" and item.get("status") == "completed"):
+        # A Codex dream's stream: a completed call to a memory tool and what
+        # it answered come as one item, read here as Claude Code's two blocks.
+        return [
+            {"type": "tool_use", "id": item.get("id"),
+             "name": f"mcp__{item.get('server', '')}__{item.get('tool', '')}",
+             "input": item.get("arguments")},
+            {"type": "tool_result", "tool_use_id": item.get("id"), "content": item.get("result")},
+        ]
+    return []
 
 
 def _events(folder: Path) -> list[dict]:
@@ -394,6 +456,12 @@ def _last_words(events: list[dict]) -> str:
     for event in events:
         if event.get("type") == "result" and isinstance(event.get("result"), str):
             said = event["result"]
+        elif event.get("type") == "item.completed":
+            # A Codex dream's: its last message.
+            item = event.get("item")
+            if (isinstance(item, dict) and item.get("type") == "agent_message"
+                    and isinstance(item.get("text"), str)):
+                said = item["text"]
     return said
 
 
@@ -451,6 +519,16 @@ def _signature(path: Path) -> tuple[int, int] | None:
     except OSError:
         return None
     return stat.st_size, stat.st_mtime_ns
+
+
+def _served_from_a_host() -> bool:
+    """Whether a host that hands Mnemos its keys (Hermes) serves this page. Its
+    plugin rules keep a plugin to its own data and to the programs it says it
+    starts, so from there the page shows the memory and looks at nothing else
+    on the machine."""
+    from ..llm import host_secrets_active
+
+    return host_secrets_active()
 
 
 def _launch_agents() -> Path:
@@ -532,10 +610,13 @@ class Exporter:
         home, path = str(Path.home()), str(self.db)
         return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
 
-    def identity(self, model: str = "") -> dict:
-        """Who this is: the model that signs its memories, named as Mnemos names it."""
+    def identity(self, model: str = "", name: str = "") -> dict:
+        """Who this is: the name it was given, else the model that signs its
+        memories, named as Mnemos names it. ``agentName`` is the given name
+        alone: memories signed with it are the mind's own, as the model's are."""
         return {"agentId": self.scope.agent_id, "model": model, "unfiled": UNFILED in (self.scope.person_id, self.scope.project_scope),
-                "name": (display_name(model) if model else "") or self.scope.agent_id,
+                "agentName": name,
+                "name": name or (display_name(model) if model else "") or self.scope.agent_id,
                 "person": self.person or None, "personId": self.scope.person_id,
                 "project": self.scope.project_scope, "store": self._store_shown()}
 
@@ -628,6 +709,9 @@ class Exporter:
                 "minutes": round((end - start).total_seconds() / 60, 1) if start and end else None,
                 "model": model, "modelName": display_name(model) if model else "",
                 "tokens": r.get("tokens"), "waiting": r.get("waiting"),
+                # whether the hour had the web, and the searches and pages it
+                # read, as the hour recorded them (None for older hours)
+                "online": r.get("online"), "web": r.get("web"),
                 # only the row check (by hour id) answers "did this hour write
                 # to the real memory"; the first hours were checked by hashing
                 # the whole file, which any other session writing at the time
@@ -635,6 +719,10 @@ class Exporter:
                 "untouched": r.get("live_store_untouched"),
                 "check": "rows" if "live_store_untouched" in r else (
                     "whole-file" if "live_store_unchanged" in r else None),
+                # whether the hour's guard set aside what it wrote, as its
+                # record says (it ran as another model than it was started
+                # as); never guessed from whose name the hour ran under
+                "guarded": guarded(r),
                 "discarded": r.get("discarded_ids") or [], "journal": journal, "notes": notes, "made": made,
                 **self._walked(r["id"], folder),
             })
@@ -660,6 +748,13 @@ class Exporter:
         decides the switch, and what leaves the machine with each message."""
         from .. import jev
 
+        if _served_from_a_host():
+            # Never Mnemos's to use there (its key is in a file, and a host's
+            # plugin reads no key from one, and the cue it judges is Claude
+            # Code's), so the page looks for neither the switch nor the key
+            # file, and says Jev doesn't apply here (``applies``) rather than
+            # show a panel of numbers it never read.
+            return {"on": False, "key": False, "env": False, "applies": False}
         try:
             status = jev.status()
         except Exception:
@@ -669,12 +764,30 @@ class Exporter:
                 "messageChars": status["message_chars"], "candidates": status["candidates"],
                 "lineChars": status["line_chars"]}
 
-    def schedule(self) -> list[dict]:
+    def schedule(self, quiet: dict | None = None) -> list[dict]:
         """Whether anything wakes the hours on its own: a LaunchAgent, a
         systemd user timer (what `mnemos daemon install --hours` writes where
         systemd runs) or a crontab line that runs them for this agent. ``when``
-        is the time of day when the schedule names one, else None."""
+        is the time of day when the schedule names one, else None.
+
+        Served from inside a host (Hermes), the page reads nobody's
+        LaunchAgents, timers or crontab, and starts no program to ask whether
+        one is loaded (until 0.6.7 it did, each time the page was read). There
+        what wakes an hour is Hermes's own job, so the schedule is the jobs that
+        run, from the one reader Settings shows them from (``quiet``, as
+        ``quiet_hours`` made it): nothing when none runs, or when they can't
+        be read (Settings then says it can't tell)."""
         found = []
+        if _served_from_a_host():
+            hours = (quiet if quiet is not None else self.quiet_hours()).get("hours") or {}
+            for kind in ("mine", "ours", "dream"):
+                job = hours.get(kind)
+                if not job or not job.get("on"):
+                    continue
+                clock = re.fullmatch(r"(\d\d):(\d\d)", str(job.get("at") or ""))
+                at = {"Hour": int(clock.group(1)), "Minute": int(clock.group(2))} if clock else None
+                found.append({"label": f"mnemos-hour-{kind}", "when": at, "kind": kind, "loaded": True})
+            return found
         agents = _launch_agents()
         for plist_path in sorted(agents.glob("*.plist")) if agents.is_dir() else []:
             try:
@@ -725,11 +838,57 @@ class Exporter:
             found.append({"label": "crontab", "when": at, "kind": kind, "loaded": True})
         return found
 
+    def quiet_hours(self) -> dict:
+        """Each quiet hour as Settings shows it, one by one.
+
+        Here: ``{"where": "here", "hours": {kind: {"on", "at", "minutes",
+        "online"}}, "cant": sentence or None}``, each hour as it is on this
+        machine now (``state.hours_now``), ``cant`` saying why none can be
+        turned on here, when none can, and ``via``, the host of the endpoint
+        the hours reach their model through (``state.hours_via``), or ``""``
+        on the person's Claude plan. ``runner`` is who runs them
+        (``state.hour_runner``: ``{"runner", "model"}``), which Settings
+        shows and says how to change.
+
+        Served from inside Hermes: ``{"where": "hermes", "hours": {kind: {"at",
+        "on", "online", "limited", "made_by"} or None}}``, each hour as
+        Hermes has it scheduled (``scheduled_in_hermes``: a kind with no job is
+        None), and ``"hours": None`` when its jobs can't be read, so the page
+        says it can't tell rather than "off". Reads only; never fails."""
+        if _served_from_a_host():
+            try:
+                from ..integrations.hermes.hours import scheduled_in_hermes
+
+                return {"where": "hermes", "hours": scheduled_in_hermes()}
+            except Exception:
+                logger.debug("could not read Hermes's scheduled jobs", exc_info=True)
+                return {"where": "hermes", "hours": None}
+        try:
+            from .. import cli
+            from ..setup import scheduler, state
+
+            hours = state.hours_now(self.scope.agent_id)
+            via = state.hours_via()
+            runner = state.hour_runner(self.scope.agent_id)
+            cant = None
+            if scheduler.detect_backend() == "unsupported":
+                cant = cli._NO_SCHEDULER
+            elif runner["runner"] == "codex" and not scheduler.find_codex():
+                cant = f"The dream can't be turned on here: {cli._NO_CODEX}."
+            elif runner["runner"] != "codex" and not scheduler.find_claude():
+                cant = f"None can be turned on here: {cli._NO_CLAUDE}."
+        except Exception:
+            logger.debug("could not read the quiet hours", exc_info=True)
+            return {"where": "here", "hours": None, "cant": None, "via": ""}
+        return {"where": "here", "hours": hours, "cant": cant, "via": via, "runner": runner}
+
     def export(self, now: datetime | None = None) -> tuple[dict, dict]:
         """The page's two documents, ``(life, memories)``. Writes nothing."""
         from ..shared_memory import notebook
 
-        shared = notebook()
+        # Inside a host the page is of this agent's memory alone, and the
+        # shared one is every agent's: not read here, and the page says so.
+        shared = {"status": "elsewhere", "rows": []} if _served_from_a_host() else notebook()
         now = now or datetime.now(timezone.utc)
         if not self.db.is_file():
             return ({"made": iso(now), "missing": True, "identity": self.identity(), "shared": shared},
@@ -738,7 +897,8 @@ class Exporter:
         conn = open_read_only(self.db)
         try:
             reading = _Reading(conn, self.scope)
-            who = self.identity(reading.model())
+            model = reading.model()
+            who = self.identity(model, reading.name(model))
             journal = reading.journal_rows()
             notes = reading.note_rows()
             asks = reading.questions()
@@ -751,6 +911,7 @@ class Exporter:
             hours = self.hours(files, reading)
         finally:
             conn.close()
+        quiet = self.quiet_hours()
         open_asks = [a for a in asks if not a["answered_at"]]
         by_kind: dict[str, int] = {}
         for ask in open_asks:
@@ -760,7 +921,8 @@ class Exporter:
             "made": iso(now),
             "identity": who,
             "hours": hours,
-            "schedule": self.schedule(),
+            "schedule": self.schedule(quiet),
+            "quietHours": quiet,
             "jev": self.jev(),
             "shared": shared,
             "journal": journal,
@@ -786,8 +948,9 @@ class Exporter:
 # ── What came to mind just now ──
 
 # What each kind of call did to the memories it names: a recall brings them back, a wake is the briefing, a reflection
-# answers what the memory asked; a capture or a correction keeps one.
-PULSE_READ = {"recall": "recall", "context": "wake", "reflect": "reflect"}
+# answers what the memory asked, a cue is what came up by itself with a message (Hermes notes it as a call); a capture
+# or a correction keeps one.
+PULSE_READ = {"recall": "recall", "context": "wake", "reflect": "reflect", "cue": "cue"}
 PULSE_WRITTEN = {"capture": "kept", "correct": "kept"}
 PULSE_MOST = 120
 

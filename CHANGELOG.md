@@ -1,5 +1,642 @@
 # Changelog
 
+## 0.8.0 (2026-12-11)
+
+What two agents living in Mnemos found in their first week, and what their people asked. Rowan
+runs its hours through another kind of model, behind a gateway, under a name its person gave it,
+and wrote a report from the inside; Cael runs in Claude Code on WSL2. Most of it is one kind of
+thing, in Rowan's words "state that changes silently": a setting that never arrived, a name
+overwritten by the thing meant to establish it, a page that guessed when the record knew. So the
+silent things now say so.
+
+From outside, three more: Codex can run an agent's dream, and each memory keeps the project and
+chat it came from (both from quippy-dev, #13 and #14), and `mnemos uninstall` takes Mnemos out of
+one agent at a time (#17).
+
+This is 0.8.0 and not 0.7.1 because two things change under an existing install: `mnemos
+uninstall --write` on its own no longer removes anything, and the store moves to schema 20, which
+0.7.0 keeps writing to but no longer maintains. Sessions keep the code they started with, so
+restart them after updating. The Hermes plugin moves with it (`mnemos-continuity>=0.8.0,<0.9`); a
+plugin pinned at 0.7.0 keeps `<0.8`, so Hermes installs 0.8.0 only once its catalog pin moves.
+
+### A mind with a name of its own
+
+- **The page calls it by its name.** A mind its person named was titled with whatever model id
+  its last session introduced itself with, and every memory it had signed with its name read as
+  "a colleague's". `mnemos_introduce` and the server's signing line now say: `agent_model` is
+  always your exact model id; if the human gave you a name of your own, pass it as `agent_name`
+  too and sign with it, because the name outlives the model. Mnemos keeps both: the name is who
+  the mind is, the model is what it runs on (its quiet hours run that one). A write without
+  `signed_as` is signed with the session's name. The page's heading uses the name, and a memory
+  signed with it is the mind's own. An introduce without a name, from the same model, no longer
+  erases the stored one. When the operator set `MNEMOS_AGENT_MODEL`, introduce keeps that for the
+  page too, since it's who signs. A name must still be one word (letters, digits and `._:/@-`).
+- **It wakes as itself.** A named mind's sessions woke as a guest in its own memory ("This memory
+  is mostly Rowan's; if I'm not Rowan, I'm visiting"), because the reader is the harness's model
+  and the memory's resident is the name. The name now counts as the model line that gave it, so
+  the mind reads its packet, handoffs, beliefs and questions as its own; another kind of model
+  is still a guest.
+- **"Nothing it wrote was kept" only when it's true.** The page said an hour's words were set
+  aside whenever the hour's model didn't match the name the page guessed for the mind. It now
+  reads the hour's own record: the guard fired, or something was discarded.
+
+### Any model, all of it
+
+- **Quiet hours for any model.** The hours Mnemos runs refused a memory that wasn't mostly a
+  Claude model's ("The quiet hours run Claude, and this memory is mostly …'s"), so a mind on
+  DeepSeek, GPT or Qwen had to patch Mnemos to have them. They still run through Claude Code,
+  fenced exactly as before, and Claude Code reaches any model an Anthropic-compatible endpoint
+  serves (Ollama, OpenRouter, LiteLLM, a model maker's own API). An hour runs the mind's own
+  model, whoever made it, or the one chosen with `mnemos hours model <model-id> --write` (`auto`
+  to go back). Anthropic doesn't officially support other makers' models in Claude Code; it works
+  in practice. SETUP.md's "Quiet hours with any model" says how.
+- **The hours find the model's endpoint.** An hour loads none of the person's Claude Code
+  settings and a scheduled job starts with almost no environment, so a gateway set in Claude
+  Code's settings (`env` in `~/.claude/settings.json`) never reached it. The hour's Claude Code
+  is now given the endpoint, its key and its model names from there (or from the environment),
+  and nothing else from that file. The key is unset before every command the hour's shell runs,
+  and written into none of the hour's files or its record, and the hour can't read the settings
+  it came from (`~/.claude/settings.json`, its local twin, or the hours' own Claude login's).
+  Anthropic's own API address, which the
+  Claude desktop app sets in its sessions, isn't taken for an endpoint of the person's own.
+- **A named mind is itself in its hours.** Its hour runs the model it last introduced itself
+  with, signs with its name, wakes as itself, and is handed the questions kept for its model.
+- **Every maker's versions are one mind.** Only Claude's were: a mind on `gpt-5` that moved to
+  `gpt-5.1` read its earlier memories as a colleague's, and its page said so. Now any maker's
+  versions of a model are one mind (`gpt-5` and `gpt-5.1`, `glm-4.5` and `glm-4.6`, a gateway's
+  name for the same model), while different products stay apart (`gpt-5-mini`, `gemini-2.5-pro`
+  and `gemini-2.5-flash`, `deepseek-r1` and `deepseek-v3`). The page reads them the same way.
+- **What they cost, said truly.** Setup, `mnemos hours` and the page's Settings said the hours
+  run on the person's Claude plan and what the agent thinks over goes to Anthropic. With an
+  endpoint of their own they now say it runs through that endpoint (by its host, never the
+  key), on that account, and goes to whoever serves the model.
+- **A failed hour says what's missing.** An hour on a model that isn't Claude's, with no
+  endpoint, now ends with one line saying the model needs its endpoint, or another model chosen.
+
+### The hours
+
+- **A gateway's name for the same model.** Through a gateway, the harness can report the
+  provider's short name (`deepseek-v4.1-flash`) for exactly the model the hour was given
+  (`ollama-cloud/deepseek-v4.1-flash-subscription`). The guard compared them exactly, stopped
+  the hour and set aside all it wrote. Names now match once a provider path, a trailing
+  `-subscription` and case are set aside; a different model, or another provider's, is still
+  refused. Claude Code's own names (`opus`, `sonnet`) match the id it reports for them, and so
+  does an id with a longer context asked for (`claude-opus-5-5[1m]`).
+- **The hour's memory server knows who signs.** The hour's `mcp.json` gave its server only the
+  hour's id, and an MCP client starts a server with little else, so `MNEMOS_AGENT_MODEL` never
+  reached it and the hour's writes were signed by whatever else resolved. It now also carries
+  `MNEMOS_AGENT_MODEL`, `MNEMOS_PERSON_NAME`, the shared-memory and meaning-search settings when
+  they're set; never a key.
+- **A skipped dream says what it looked for.** "Nothing new since…" was untrue on nights with
+  many new memories: a dream runs on memories' questions and on new memories that echo older
+  ones, not on new memories alone. The skip now says that, and when the echoes couldn't be looked
+  for (meaning search unavailable, or an error) it says why, also in the hour's record as
+  `rhymes_unseen`. When a dream runs is unchanged.
+
+### Asking about the hours
+
+- **The agent says what each quiet hour gives you both.** Alongside what each hour is and what it
+  costs, the agent now says plainly what it's for between you: its own hour means it comes back
+  with thoughts of its own to bring you; our hour means it starts the next day knowing where you
+  left off; the dream keeps its memory connected, like sleep, so it remembers you better over
+  time. It still makes clear the choice is yours. In Claude Code and inside Hermes, in the first
+  session and the reminders after it.
+- **An hour you don't answer about is asked once.** When the agent walks you through the quiet
+  hours, in the first session or a reminder after it, it asks about each hour once. If you go on
+  to something else, it changes nothing, says once, lightly, that the choice waits for you in the
+  page's Settings (inside Hermes, that the page shows them and you can ask it), and doesn't ask
+  again that session. Through 0.7.0 nothing said what to do then, and an agent asked again in its
+  very next reply. The reminders still stop after three sessions.
+- **A no from before 0.7.0 counts in a first session too.** Someone who said no to the quiet hours
+  in an older setup, and had their first session only after updating, was walked through all
+  three anyway. Now that session's tour says in a line that their hours are chosen, as 0.7.0
+  already did for an agent that had Mnemos before.
+
+### Saying the silent things
+
+- **Words-only recall says so.** Without the embeddings extra and its one-time download, recall
+  matches words only: a memory put in other words doesn't come back. Only `mnemos doctor` said
+  so. Now one line in the wake says it while it's true, an empty recall says only words were
+  searched, and `mnemos connect` says it once. `MNEMOS_WORDS_ONLY_NOTICE=off` quiets the wake and
+  recall lines for someone who keeps words only on purpose.
+- **The keep reminder.** The hooks only ever brought memory in; nothing reminded an agent to keep
+  anything, and a busy session could end with nothing kept. A new Stop hook, `mnemos hook stop`,
+  asks once per session when the session did real work (10 tool calls, or 6 of the person's
+  messages) and kept nothing, and says that nothing is a fine answer. Only when someone is there:
+  a scripted `claude -p`, or an app driving Claude Code, is never asked, since the reminder's turn
+  would become its answer. Claude Code only.
+  `hooks install` and `connect` add it; `--no-stop` leaves it out. **Existing installs** get it
+  by running `mnemos connect claude-code --write` again.
+- **Journal by day.** Recall finds journal entries by match, sharing its rows with memories, so
+  an entry whose words didn't match never came back however often it was asked for.
+  `mnemos_journal(day="YYYY-MM-DD")` lists every entry of a day, by the machine's clock, as the
+  page groups them; recall's description says so.
+- **Fallbacks that hid.** An unreadable `~/.mnemos/config.json` was silently treated as empty:
+  doctor now shows it, with the error, and the process warns once. `mnemos journal` and `notes`
+  said "empty" when they had opened another agent's memory, or none: they now name the agent and
+  the store. Doctor says when the agent id is the default because none was set, and names the
+  other memories on the machine.
+- **The docs** no longer say the hooks "make sure" the agent keeps its memory; they say the hooks
+  only bring memory in, and that meaning search needs the extra and the download.
+
+### Taking Mnemos out of one agent
+
+- **Breaking: `mnemos uninstall --write` on its own removes nothing now.** It took Mnemos out of
+  every agent on the machine at once (Claude Code, Claude Desktop, Codex, Gemini CLI, Grok,
+  OpenClaw, every Hermes profile) and unscheduled the jobs, and `mnemos connect` told anyone
+  moving one agent onto another memory to run it. Following that advice cut every other mind here
+  off from its memory. **Migration:** to take Mnemos out of everything, as before, run
+  `mnemos uninstall --all --write`. A bare `mnemos uninstall` still shows what it would remove.
+- **`mnemos uninstall <agent> --write` takes Mnemos out of that agent alone** (`claude-code`,
+  `claude-desktop`, `codex`, `gemini`, `grok`, `openclaw` or `hermes`, with `--profile` for one
+  Hermes profile): its hooks, its own server, and its quiet hours. For Claude Code those are the
+  hour jobs `mnemos hours` scheduled for its memory, since they start Claude Code on your plan,
+  except a dream that memory's hours run through Codex; for Codex, that dream (it starts Codex on
+  your account), and who runs the hours stays chosen; for Hermes and OpenClaw, the hour jobs in
+  their own schedulers. Gemini CLI and Grok have no hour jobs to remove. Every other agent is left
+  as it is. The memory stays, and so does its
+  scheduled upkeep, since another agent may open the same memory; it says how to remove the upkeep
+  when none does. Codex's hooks are looked for under `CODEX_HOME`, where connect writes them.
+- **Connect's refusal points at the safe way.** When an agent already has a server for another
+  memory, connect names that memory and gives the two commands that touch only that agent:
+  `mnemos uninstall <agent> --write`, then `mnemos connect <agent> --write` with the memory asked
+  for.
+- **The connect listing says when an agent opens someone else's memory.** For every agent it
+  names any server, hook or Hermes memory provider that opens a memory other than the one shown,
+  and which other agent uses it. Codex's wake hook once woke it with Claude Code's memory, and all
+  the listing said was "wakes with its memory: not set". It also says when two agents open the
+  same memory, and no longer calls a memory "its own already" when it isn't named for that agent.
+  Every Hermes profile counts as an agent of its own here, read by its own settings, including
+  when the agent listed is Hermes.
+
+### Codex runs the dream
+
+From quippy-dev (#13), written on 0.6.7 and fitted to the hours as they are now.
+
+- **Codex can run an agent's dream.** Until now Mnemos ran quiet hours only through Claude Code,
+  because no other agent's flags were shown to wall a run in. `codex exec` now can be, for the
+  dream: none of the person's Codex config, rules or hooks, read-only and ephemeral, every host
+  tool feature the installed Codex knows off (computer and browser use and image generation
+  among them), a model catalog made from Codex's own entry that keeps the model's
+  instructions and takes out its shell and patch tools, and one MCP server, Mnemos, scoped to the
+  memory, with only the dream's memory tools and shared memory off. A dream that does anything
+  else, anything Codex reports beyond its words, reasoning and memory calls, is stopped and
+  what it wrote discarded. It runs on the person's Codex account, so what
+  the agent thinks over in it goes to OpenAI. It needs Codex 0.167 or newer.
+- **Chosen per agent.** `mnemos hours runner codex [--model ID] --write` keeps it in the agent's
+  `choice.json`, and `mnemos hours runner claude-code --write` goes back; without `--write` it
+  says what would change and what it costs. Codex runs only the dream, so choosing it turns its
+  own hour and our hour off, `mnemos hours on mine` (or `ours`) is refused with what to do
+  instead, and `mnemos hours on all` is the dream. A dream that's on is scheduled again through
+  the runner chosen; switching turns nothing on, and turning the hours off keeps the choice.
+  Codex is asked first, reading only: its version, the model's cached catalog entry and its
+  managed policy. If it can't run the dream, nothing changes. The page's Settings shows which
+  runs them and the command to change it.
+- **Its model.** `mnemos life --model` (the dream's job carries the one chosen), then
+  `MNEMOS_HOUR_MODEL`, then the Codex model chosen for the agent, then the memory's own when it
+  isn't Claude. A memory that's mostly Claude's, or empty, needs one chosen. `mnemos hours model`
+  stays Claude Code's.
+- **It wakes light.** A Codex dream has no SessionStart hook, so `mnemos_context` now honors
+  `MNEMOS_WAKE=light`, which its server is given: the replies, questions and notes waiting for
+  the person's next session stay waiting.
+- **The page reads its trail.** Codex's memory calls and its closing words show in the dream's
+  record on the page, as Claude Code's do. Codex reports tokens only when its turn ends, so the
+  token ceiling can't stop a Codex dream: one that goes past it says so in its record, and the
+  time limit is its bound, stopping Codex and everything it started.
+  The record keeps the model asked for with `model_verified: false`, since Codex doesn't say
+  which model served it.
+
+### Each memory remembers which project and chat it came from
+
+From quippy-dev (#14).
+
+- **Codex's chats keep their own handoffs.** Codex sends each memory call the chat it comes from
+  (`threadId`, and `sessionId`, which a chat shares with its subagents). Mnemos takes the chat as
+  the session the write belongs to, so two Codex chats working at once each get their own handoff
+  back first, as Claude Code sessions already did.
+- **Where an entry came from.** New memories, handoffs, journal entries and notes keep the project
+  and chat they were written in, when that's known: the chat from Codex, and the project it's
+  assigned to from Codex's own state on this machine, which the installed Codex hooks read
+  (`--codex-origin`; `mnemos hooks install codex --write` refreshes them). Recall and the waking
+  packet show it beside the entry. It is only a label: it never changes who can recall what or
+  the memory's scope, and the working directory never decides it. Entries from before have none,
+  and opening or editing one doesn't invent one; a chat moved to another project labels what's
+  written after.
+- **The store gains one column.** Schema 20 adds `origin_json` (empty by default) to four tables,
+  after the usual verified backup; the shared store upgrades the same way before its first write.
+  The maintenance code version is 27, so a session still running 0.7.0 keeps taking its own
+  writes but stops maintaining the store, and says to restart.
+- The light wake still answers an explicit `mnemos_context` query, and a hook reads its input
+  with `poll`, so a descriptor past 1024 no longer fails.
+
+## 0.7.0 (2026-11-24)
+
+Quiet hours are off until you choose them, one at a time, and an hour goes online only if you
+let it. Every agent's first session now shows its person around, and an agent that already had
+Mnemos tells them what's new. Then more fixes inside Hermes: the rest of what Nous's review of the
+catalog entry found (NousResearch/hermes-agent#151540), beyond the two 0.6.7 took, and what three
+more reads of the plugin found after it. A few of those reach every agent, listed under
+"Everywhere": a correction that names its memory by id, and the upkeep process. Beyond those, the
+Hermes fixes change nothing outside Hermes; a read of every change against the release before
+it, run both ways, found nothing else.
+
+This is 0.7.0 and not 0.6.8 because what a new install gets has changed: no quiet hours until
+you choose them, and an hour offline until you say otherwise. Sessions keep the code they started
+with, so restart them after updating.
+
+### Quiet hours, chosen one by one
+
+- **Off until you choose them.** Setup no longer asks about the quiet hours or turns any on. It
+  says in one line whether they're on. In Claude Code, and inside Hermes, the agent then tells you
+  about each in its next session and sets up only the ones you want; with any other agent, the
+  line says where to see and choose them. Through 0.6.7 a terminal's question turned all three on
+  with Enter, an agent running setup was told yes was the default, and since 0.6.1 `mnemos connect
+  claude-code` ended with two lines that contradicted each other. Hours already on stay on, at
+  their times. An app that sets Mnemos up and counts on the hours being on turns them on itself:
+  `mnemos hours on all --write`, or `mnemos daemon install --hours --write` as before.
+- **Each hour on its own.** `mnemos hours` shows each one: on or off, when, for how long, online
+  or not. `mnemos hours on|off HOUR [--at HH:MM] [--minutes N] [--online|--offline] --write`
+  changes one at a time (HOUR is mine, ours, dream or all); without `--write` it says what would
+  change and changes nothing, and `mnemos hours keep --write` keeps them as they are. The page's
+  Settings has a row for each, with its own switch, its start, its length and, for the own hour
+  and our hour, whether it may go online; Save changes only what you changed. Through 0.6.7 one
+  switch turned all three on or off, and changing one time scheduled all three again. `mnemos
+  daemon install --hours` now keeps the times the hours have instead of resetting them, and the
+  length shown is the length an hour runs for, `life.minutes.<kind>` in Mnemos's config included.
+  An hour's job runs the same copy of Mnemos as the agent's upkeep, whichever copy turned it on.
+  For a Hermes agent's memory, `mnemos hours` shows the hours as Hermes has them and changes
+  nothing: there the agent changes them.
+- **Offline unless you choose.** The own hour and our hour can search and read the web only when
+  you turn that on for that hour; a dream never can. Through 0.6.7 the own hour could always
+  search the web and read any page (its shell can't reach the network). An own hour scheduled
+  before this release keeps the web it had while it stays scheduled; turned off and on again, it's
+  offline until you choose. Each hour is told in a line whether it can go online, its record lists
+  every search it made and every page it read, and the page's Hours tab shows them. `mnemos life
+  --dry-run` says whether an hour would be online, and with which tools.
+- **Every agent's first session shows its person around.** It ends with a short tour: what the
+  agent will remember and how, that what isn't used fades unless they ask it to always remember,
+  and the page where they can see all of it, answer its notes, and correct anything or let it go.
+  An agent that already knew the person gives the same tour: the memory is new to them. Where
+  Mnemos sets the hours (Claude Code, and inside Hermes), the quiet hours follow, one at a time,
+  each as it is now and the choice entirely theirs, then the page. The agent is told to say it
+  would like the time only if it would.
+- **An agent that already had Mnemos tells its person what's new**, in its wake and in
+  `mnemos_context`, with each hour as it is now, until they answer or it has been shown in three
+  sessions. A no to the quiet hours from before this release counts as the answer: they aren't
+  asked again.
+- **Inside Hermes, each hour the agent makes is limited to its memory.** It makes the hours the
+  person wants with Hermes's own `cronjob_manage`, each job naming the tools it may use
+  (`enabled_toolsets`: the memory's, the day's conversations for our hour, and the web only where
+  chosen), so Hermes itself holds the hour to them, and it keeps the answer with `mnemos_hour`'s
+  new `chosen`. A job it finds that isn't limited, such as one made with `hermes cron create`,
+  which runs with every tool Hermes gives a scheduled job, the web among them, is described as it
+  is, and the agent offers to remake it limited. `mnemos connect hermes` no longer rewrites a job
+  the agent made, and its `--hours` says its jobs aren't limited to the memory. The page's
+  Settings shows each hour as Hermes has it, only to read, and its Jev panel, which can't apply
+  there, is gone.
+- **`mnemos connect`'s preview ends with the command that does what it showed.** Through 0.6.7 it
+  ended with `mnemos connect <agent> --write` whatever flags you gave, so `connect hermes --hours`,
+  run again as it said, left the hours out. Now every flag you gave stays. Its hours step says
+  where each job's reply goes: Hermes keeps it on this machine, and OpenClaw sends it to no chat or
+  channel.
+
+### Inside Hermes: what leaves, and whose it is
+
+- **The upkeep process is handed only what it needs, each by name.** The upkeep a capture or the
+  end of a session starts runs in a process of its own. Until 0.6.7 it was given everything
+  Hermes's process holds; 0.6.7 kept back the keys, but still passed any name that began `MNEMOS_`
+  or `LC_` and didn't look like a key, and a proxy's address every time. Now it gets, each by name,
+  what a process needs to run (the path, the home folder, the language),
+  Mnemos's own tuning numbers, and what was chosen for Mnemos, read through Hermes for the profile
+  that is speaking: the chosen provider's one key, only when Mnemos may use a model
+  (`deep_maintenance`), and Gemini's only when meaning search is set to it. No name goes because of
+  what it looks like: not another `MNEMOS_` one, nor an `LC_` one that isn't the locale's. If its
+  settings can't be read, the upkeep runs in the call that asked instead of not at all. Among the
+  plain names are where the machine's certificates and a model's cache are (a NixOS machine's, a
+  company's, Hugging Face's cache under its older name) and what a local model needs to load:
+  without them upkeep failed inside Hermes where the same upkeep outside it worked. A proxy's
+  address, which can hold a password, goes only to a process that will reach a provider.
+- **A profile never takes what the gateway's environment says.** One gateway can serve several
+  profiles, and its environment is the one it was started for. Read straight from it, that
+  profile's choices were every profile's: its model provider (`MNEMOS_LLM_PROVIDER` also read as
+  `llm.provider` in Mnemos's config), its provider for meaning search (`MNEMOS_EMBEDDINGS_PROVIDER`,
+  the same way: a profile that chose nothing, holding a Gemini key for something else, had its
+  memory's words sent to Google), its memory (`MNEMOS_DB_PATH`, `MNEMOS_AGENT_ID` and the like: every
+  profile that named none opened that one file, as that one agent) and its person's name. Inside
+  Hermes all of these are now asked of Hermes, which answers for the profile that is speaking, or
+  come from the config file. So is every other setting of Mnemos's: its numbers
+  (`MNEMOS_CONSOLIDATION_DECAY_RATE` and the like), the Gemini model's name, whether upkeep runs
+  in the call, and whether the machine's shared memory is on and where it is: a profile that had
+  turned sharing off (`MNEMOS_SHARED_MEMORY=off`) went on sharing, on the gateway's word.
+- **Sharing turned off where Hermes starts stays off.** A profile that says nothing about it, under
+  a Hermes started with `MNEMOS_SHARED_MEMORY=off` in its shell or service, shares nothing. It is
+  the one setting read from there, since it can only withhold; the profile's own answer wins.
+- **A memory named only where Hermes starts is no longer passed over in silence.** A gateway
+  serving profiles doesn't pass `MNEMOS_DB_PATH`, `MNEMOS_AGENT_ID`, `MNEMOS_PERSON_ID` or
+  `MNEMOS_PROJECT_SCOPE` set in its shell or service to a profile, which then starts a memory of
+  its own. Hermes's log now names the settings passed over (never their values) and this
+  profile's memory, and the plugin's README says, under "Upgrading from 0.6.6", how to go on
+  with the earlier one, which is left untouched.
+- **Inside Hermes, another agent's marks in the environment are not this agent's.** Hermes started
+  from a Claude Code session carries that session's marks (`CLAUDECODE`, its session id, its
+  model). Mnemos took them for its own: what the Hermes agent kept was signed with Claude Code's
+  model and filed under Claude Code's session, and `~/.claude/settings.json` was read to find
+  that model. Inside Hermes none of them is read, and the model that signs is the one Hermes names.
+  The outside judge for what comes with a message (Jev, a Claude Code setting) is never on there.
+- **A Hermes agent's page is of that agent's memory, and no other.** The page showed the other
+  agents whose memory is kept beside this one's, and the plugin's README said it only read them.
+  It wrote in them too (a note, a correction, a memory let go), and in the machine's shared
+  memory, other agents' entries included. To show the quiet hours it also read every LaunchAgent
+  (or systemd unit, or the crontab) on the machine and ran `launchctl`, `systemctl` or `crontab`,
+  though the README said Mnemos starts no other program; and its own threads, which serve whoever
+  asks, could read keys outside any profile. And reading the others was itself too much: on a
+  gateway that serves several profiles, the page one profile's agent opened served every other
+  profile's memory, whole. Inside Hermes the page now writes in its own agent's memory and
+  nothing else, and shows no other agent's but in Hermes's classic terminal (below): not what they
+  share, no program run, no key read. Anywhere else the page is yours over all of them, as
+  before.
+- **In Hermes's classic terminal the page shows the other agents again, only to read.** Narrowed
+  to its own agent everywhere, the page also took from you, at Hermes's own terminal, the switch
+  between the agents Mnemos keeps a memory for that it gives you anywhere else. Opened there, it
+  lists them again and shows each whole, reading their memory files in `~/.mnemos`, beside this
+  one's, so that nothing in them changes. It writes in none of them: Mnemos refuses every
+  request to write in another agent's memory, whatever the page sends, and the page shows them
+  without the places to write, with a line that says whose notebook it is. Opened anywhere
+  else (a chat, where the agent may be a bot other people talk to, handed the page's link, or the
+  TUI, which Hermes's web dashboard also runs for a browser), the page is still this agent's
+  alone. Hermes gives a third-party integration started with `hermes chat --source tool` the
+  classic terminal's platform too, so `page_shows_other_agents` in `mnemos.json` (on by default)
+  turns this off: the page is then this agent's alone everywhere, and the agent isn't told
+  otherwise. Any value but true, 1, or the word true, yes or on turns it off, and one that isn't
+  a yes or a no is named in Hermes's log, once. Outside Hermes nothing changes.
+- **A scheduled run writes nothing by itself.** Hermes gives its cron jobs the memory too, and its
+  provider guide asks that automatic writes be skipped there. Mnemos skipped its upkeep and the
+  copy of MEMORY.md, and the rest ran as in a conversation: the job was woken (a session counted,
+  and what shows once, a question or your note, spent on a run nobody reads), what came with its
+  prompt was strengthened by coming, and the rules told it to leave a handoff, which the next new
+  chat woke to. Now a job gets a short read of the memory that records nothing, what comes with
+  its prompt leaves no trace, it is told what kind of run this is, and it isn't offered the page.
+  The agent's own tools work there as before: a job can be its quiet hour. What it keeps there is
+  kept, and the upkeep a save is followed by in a conversation waits for one: a job that kept one
+  thing used to start a cycle over the whole memory.
+
+### Inside Hermes: the rest
+
+- **The notebook's mind lights on every message, inside Hermes.** The page lights the memories
+  that come to mind as they come, and in Hermes what came up with a message left nothing for it
+  to read. Now a conversation notes which memories came up, by their ids and none of the
+  message's words. A scheduled run still notes nothing, and a message doesn't count the day as
+  one the agent lived.
+- **The agent has its quiet hours again, inside Hermes.** A twelfth tool, `mnemos_hour`, hands it
+  the hour `mnemos life --hour <kind> --handoff` hands any agent (its own, the day's work, or a
+  dream), from the same code: the same words and material, read from the profile's own memory
+  without changing it. What waits for the day's work or a dream is handed once; the agent's own
+  hour hands an open question again until it's answered. After the hand-off's opening come a
+  few sentences true only in Hermes: which of its memory's tools answer the hour, where a note
+  waits for the person, and, for the day's work, that the day's conversations are read with
+  `session_search`, to be looked for behind Hermes's tool search, where Hermes keeps it by default
+  in a scheduled run as in a conversation. The model an hour is prepared for (`MNEMOS_HOUR_MODEL`, if set) is the
+  profile's, asked of Hermes, never the gateway's own environment. It runs nothing and calls no
+  model. It is for a quiet-hour job, or for when
+  the person asks for it; where the hour can't be prepared (Windows) it says so and changes
+  nothing, and where it can't be handed (a store locked or damaged) it says why in a sentence of
+  its own. A catalog install's first session no longer says quiet hours aren't offered: it offers
+  them one at a time, as under "Quiet hours, chosen one by one" above, and the agent makes the
+  ones the person wants with Hermes's own `cronjob_manage`, which it is told to look for behind
+  Hermes's tool search, where Hermes keeps it by default (or gives the person the `hermes cron
+  create` lines in the README). They run only while Hermes's gateway runs, and each is saved and
+  sent to nobody. Mnemos makes no job itself. They need macOS or Linux: on Windows the first
+  session says they aren't offered.
+- **A long paste of markup no longer holds up recall.** The pattern that takes Hermes's
+  `<memory-context>` off a message tried every `<` against everything after it: 51,000 characters
+  of them took 3.7 seconds, on every message, while Hermes waited for its recall. It's one pass
+  now, about a millisecond.
+- **The page closes when it's done with.** A page an agent opened with `mnemos_page` was served
+  for as long as Hermes ran, which for a gateway is days. It stays while a conversation that
+  opened it goes on and while someone is using it, and closes about ten minutes after both end,
+  watched from the moment it opens, so one whose conversation Hermes dropped closes too. Asked for
+  again, it opens anew.
+- **A backup of Hermes takes every profile's memory with it.** `hermes backup` takes Hermes's own
+  folder and what the memory provider names outside it. The memories are outside it, in
+  `~/.mnemos`, and Mnemos named nothing, so a backup left them behind without a word. Hermes
+  archives every profile's folder and asks only the provider of the profile it was run from, so
+  that one names them all: its own memory and each other profile's, found as that profile opens
+  it: by its `mnemos.json`, or else by `MNEMOS_DB_PATH` in its own `.env`, which Hermes is asked
+  for, for that profile (a backup left out a memory named only there; a profile Hermes can't
+  answer for goes by its `mnemos.json`). Hermes copies a file as it stands, some while after it asks, so each is
+  first folded together with what SQLite still holds in its log (while a conversation is open
+  that can be all of it), then kept as it is until the copy is done, with its log named beside
+  it for what is saved meanwhile. The machine's shared memory is left out: it isn't any one
+  Hermes's.
+- **What comes up with a message is memory, and none of the message.** Recall heads its answer
+  with the query it was asked, and the provider cut that heading off at its first line. A message
+  of several lines came back from its second line on, under "from memory", as if it had been
+  remembered; a long one filled the room there was and left none for what had been. And a memory
+  that quoted the sentence recall says when it finds nothing silenced every answer it was part
+  of.
+- **Half of Hermes's fence in a memory hides nothing.** Hermes strips from what comes with a
+  message whatever it takes for a block it fenced already, from `<memory-context>` to the next
+  `</memory-context>`. A memory holding the opening tag and another holding the closing one, as
+  words about Hermes, made it cut out every memory between them, and leave one memory's words
+  under another's id. Every such tag is now taken out of every memory that comes with a message,
+  the tag and never the words around it, before the memories go to Hermes; a tag is whatever
+  Hermes reads as one, however it is spaced or cased, and they are taken out until none is left
+  (a tag hidden in another's letters, `<memory-<memory-context>context>`, is one too).
+- **A long message is looked up by its start and its end.** Hermes hands over the whole message,
+  however much was pasted into it, and every word of it was searched before the turn began: on
+  1,500 memories, 18 ms for a question, 1.3 seconds with 50,000 characters pasted in, 2.4 with
+  100,000, and with Gemini chosen for meaning search all of it went there. It searches no more
+  than the recall tool takes (4,096 characters) now: about 0.13 seconds at any length.
+- **What the agent writes under one of Mnemos's own headings is kept whole.** A memory, a
+  correction or a line for MEMORY.md that quoted "# Mnemos Recall" was cut off there, as if the
+  rest had been added by the provider. Only what is searched for is cut that way.
+- **A home that names part of its memory gets the rest as its settings promise.** Hermes's
+  dashboard shows four settings, each "left empty" for a default. That held only with all four
+  empty: with the agent named and nothing else, the first session settled nothing (a memory
+  inside Hermes's own folder, another for each chat and each person), and with only the person
+  named, their name was replaced with "user". Each one left empty is now its default and each
+  one set stays as set, at the first session only: a home that has a memory already keeps it
+  where and as it is named.
+- **A session that starts while another process is writing still wakes.** A wake counts a
+  session, so it writes; with the store's write lock held past the wait SQLite gives (one long
+  write: a migration, a VACUUM, a stuck process), it raised, and Hermes builds its prompt once:
+  the whole session ran with no Mnemos in it. That session now starts on what a read gives, and
+  so does a scheduled job or a subagent's run, whose read raised too when the store couldn't be
+  opened to write. Upkeep is not such a writer: on 1,500 memories a whole cycle held the lock 37 times, 25 ms at
+  the longest.
+- **How many threads torch takes is Hermes's to say.** Where Hermes's Python has a local
+  embedding model, loading it capped torch at two threads for everything in Hermes's process.
+- **You're told when memory came with your message.** Hermes shows a line when it did ("Mnemos —
+  recalled 3 memories"), from what the provider says its last recall brought. Mnemos said nothing,
+  so nothing showed.
+- **Each message is recalled for once.** After every turn Mnemos recalled the turn's text again, to
+  warm a next recall that is always for other words. It warmed nothing, held the conversation's
+  lock while the next turn waited, and with Gemini chosen sent the turn's words there twice.
+- **A tool answers in the words that were kept.** Everything outside ASCII came back as an escape:
+  a memory in Chinese or Japanese was five times its size in the answer, past the limit its text
+  had been cut to. And half a character pair in what the model sent came back as a codec error in
+  place of the memory being kept.
+- **What Hermes shows about Mnemos is true of it there.** The settings in Hermes's dashboard gave,
+  as the default place for the memory, where it was kept before it moved to `~/.mnemos`, and the
+  dashboard saves a default it shows; each now says in plain words what it is, and the one that
+  lets a model work on the memory says what then leaves the machine. The page's tool says how long
+  the page stays here, not in an MCP session. And a health card with no local model no longer says
+  to `pip install` into an environment Hermes builds.
+- **The dashboard says which person and project are used.** It said "user" and "global" for both
+  left empty; a new home takes them from `~/.mnemos/config.json` when that names them, and a home
+  that already had a memory goes on with each chat's person and name. The words now say so,
+  and those for where the memory is and which agent it is: such a home keeps its memory in
+  `$HERMES_HOME/mnemos/mnemos.db`, as the agent Hermes names for the profile.
+- **The page is offered only where it can be opened.** A first session told the agent to offer the
+  page, which opens on the computer Hermes runs on; in a chat on a phone that is no use. Outside
+  Hermes's classic terminal the agent is now told where it opens, and to offer it only when asked.
+- **A conversation called on after it ended starts again as itself**: the same profile, the same
+  conversation, the same kind of run. It started with none of what Hermes had told it. And it
+  goes on as itself: the model that signed still signs (started again, what it kept was
+  unsigned, and so was everything after a start the store was too busy for); a conversation
+  Hermes compressed on the command line is still that conversation, with its own note; and
+  nothing recalled before is served again, so a memory another process forgot meanwhile stays
+  forgotten.
+- **Asking for a backup leaves nothing behind.** Each time Hermes asked what to back up, a timer
+  thread stayed for the hold on the files; asked again, the first hold now ends with its timer.
+  Asked for twice at the same moment, one hold was stored over the other and never closed, a
+  read held on the memory for the hour; the one displaced is now closed.
+- **A line Hermes's memory tool adds twice is kept once, and removing it removes it.** Hermes
+  answers an add of a line MEMORY.md already holds with success and keeps the line once; Mnemos
+  kept it twice, and a later remove or replace, finding two, retired neither, so the removed line
+  kept coming up. Now the line is kept once, and the same words kept twice by an earlier release
+  are one entry: the next remove or replace retires both. The same means word for word, as
+  Hermes reads it: two lines that differ only in case or spacing are two entries there, and in
+  Mnemos too, and removing one leaves the other.
+- **A memory restored under another home folder is still the memory.** The first session wrote
+  `db_path` with the home folder spelled out (`/Users/ann/.mnemos/hermes.db`), so a backup
+  restored on a new Mac or under another username opened a new, empty memory, or couldn't start.
+  The path is still written spelled out, and never rewritten. When the file it names isn't
+  there, the folder it names is the `.mnemos` of another home folder beside yours
+  (`/Users/old/.mnemos/` seen from `/Users/new`), and your own `~/.mnemos/` holds a file of the
+  same name, that file is opened, and the log says so once, with both paths; the `db_path` in
+  `mnemos.json` is left as it is. A memory on a drive that isn't plugged in, or anywhere else, never falls back. A home used by two processes with different `HOME` opens the one memory it
+  names, and any other path a person set is opened, or made, exactly where it is named.
+- **A backup names only Mnemos memories.** It named whatever file a profile's `mnemos.json`
+  pointed at, a key in `~/.ssh` or another program's database, and folded that database's log
+  into it and held it open for the copy. Now each file is first opened read-only and named only
+  if it has Mnemos's own tables; anything else is left out and untouched, with a warning in
+  Hermes's log that gives the file and why. The same holds for the profile's own memory. A file
+  that can't be checked (its permissions, no file left to open it with, a lock) may be a memory,
+  and leaving one out is the worse mistake: it is named as it is, neither held nor folded in,
+  with a warning that it couldn't be checked.
+- **A backup of many profiles doesn't run out of open files.** `hermes backup` runs with the
+  shell's limit, 256 files on a Mac, and each memory held still for the copy takes three. With
+  a hundred profiles the last memories were left out and Hermes couldn't open the files to
+  archive them. A backup now asks for more room first, as a conversation's start does.
+- **Settings that can't be read stop Mnemos; they don't start a new memory.** A `mnemos.json`
+  cut short, missing a comma, not readable, or holding something other than an object of
+  settings counted as no settings: the next session chose a new, empty memory and wrote it over
+  the file, the person's edit with it. Now Mnemos doesn't start for that home, Hermes's log says
+  once, as a warning, which file and what's wrong (once for each home while Hermes runs), and
+  the file is left as it is; the agent's tools answer with the same words; `hermes memory setup` says the same, and
+  so do `mnemos hermes install`, `mnemos hermes quickstart` and `mnemos connect hermes`, which
+  write nothing and end with an error, not a traceback. A
+  blank file is still no settings. A backup leaves out only the memory of a profile whose
+  settings can't be read, with a warning, and still takes every other profile's. The file is still written beside itself and
+  then put in place, so no write leaves half of it.
+- **The Hermes plugin needs 0.7.0** (`mnemos-continuity>=0.7.0,<0.8`). A plugin pinned at an
+  earlier release keeps that release's range (`<0.7`), so Hermes installs 0.7.0 only once the
+  pin moves to this one.
+
+### Everywhere
+
+- **A correction by an id that names nothing changes nothing, and says so.** `mnemos_correct` with a
+  `target_id` that names nothing here (mistyped, made up, another agent's) captured the correction
+  as a new memory and said it had worked. The memory it meant to replace stayed in use beside it,
+  saying the old thing. Now nothing is changed or kept, and the answer names the id; the tool's
+  description says so too. The same for a forget: with an id nothing has, it archived whatever
+  memory the correction's words came closest to, and now archives nothing. A correction by a
+  query that matches nothing is still kept as new continuity, as before.
+- **An id is found however it came, and a word for "no id" is no id.** Recall shows a memory's id
+  as `id=engram_...`, and a model passes it on in backticks, quotes or brackets as often as bare;
+  each of those named nothing. And a model that has no id often fills the field with "none" or
+  "null": that is now what leaving it out is (the correction is kept as new), where it would have
+  been an id nothing has. A correction kept as new with no query no longer carries the label of
+  one ("Prior query:") in its words.
+- **Upkeep runs nothing from the folder it runs in.** The background upkeep is `python -c ...`
+  started in the store's own folder, which Python puts first on its path, and its first line
+  imported json: a `json.py` left beside a store (by anything that can write a file there, an
+  agent's own file tool included) was run by the next upkeep, outside any approval. That entry
+  now goes before anything is imported. Two more ways in are closed: an empty or relative part of
+  `PYTHONPATH` (as `export PYTHONPATH=$PYTHONPATH:/x` leaves when it was unset) was read before that
+  line ran, and a relative entry on the path of the process that asked was handed on and found in
+  the store's folder. The upkeep is now started without `PYTHONPATH`, and every place it imports
+  from is a full path: exactly where the process that asked imports from.
+- **A save never fails because upkeep couldn't start.** Starting the upkeep process could raise
+  past the save that asked for it (anything but the system's own errors did), leaving the scope's
+  claim on its upkeep held until it went stale. Whatever goes wrong there is logged, the claim is
+  given up, and the next save tries again.
+- **An empty `MNEMOS_EMBEDDING_MODEL` is no model named.** Set but empty, it asked Gemini for a
+  model with no name; it is the default now, as when unset.
+
+### The whole notebook through `mnemos interface`
+
+An app the person uses can now show everything the notebook's own page shows,
+and do everything it does but set Jev, from the one process it already keeps
+(`docs/host-interface.md`). Nothing a host written for 0.6.7 sends answers
+differently, except that an unknown command's sentence now lists every command.
+
+- **`hello`** says what this Mnemos answers: the protocol's version (1),
+  Mnemos's, the store schema, every command, whose a write will be, and the one
+  memory the process reads.
+- **`notebook`** gives each part of the page (`life`, `memories`, `pulse`)
+  exactly as the page is given it, made by the page's own code. `life` comes
+  with each picture's file, inside the mind's own studio, never its bytes.
+  `memories` can come a page at a time (optional `limit` and `offset`, with a
+  `page` that gives the `total` and the `next` offset); asked for with neither,
+  it is the whole document, as before.
+- **`summary`** gives what each part counts, the notes not yet read, the
+  questions waiting on the person, and a `change_token` that changes only when
+  something shown does (0.13 s on 3,000 memories).
+- **`read`, `hours` and `shared`**: mark the agent's notes read, set each quiet
+  hour on its own (on or off, when, for how long, and whether it may go online; the
+  older request for all three still works), and add to, correct or let go of the shared
+  notebook, each through the page's own code, with its limits and sentences. Jev
+  stays on the page: its setting takes a key, and the interface takes none.
+- **`--as-person`** makes every write the person's, whatever the shell says.
+  **`--strict-scope`** takes the scope from all four scope flags and never the
+  environment or the config, or ends at once saying which flag is missing.
+- Reading still writes nothing: every table of the store and of the shared
+  store is the same after each read, `notebook` and `summary` included.
+- **Nothing a host sends ends the process.** A line with a byte that isn't
+  UTF-8, an escape like `"\ud800"`, or 100,000 `[` in a row each ended it with a
+  Python traceback; each now gets one sentence, and the next line is answered.
+  Only a newline ends a request.
+- **Some error sentences changed** (valid requests answer exactly as before):
+  a number too large for SQLite (`limit`, `offset`, `last`, `max_results`) is
+  refused in a plain sentence, not "OverflowError: …"; a file that isn't a
+  memory says so, not "DatabaseError: file is not a database"; any other failure
+  says "Mnemos couldn't do that just now." with no Python error's name; NaN or
+  Infinity in a request is refused as not JSON; and an unknown command's
+  sentence lists every command.
+- **Nothing given is quietly changed.** Under `--strict-scope`, a scope value
+  Mnemos would read as another (`--agent-id "!!!"` as `mnemos-agent`) ends the
+  process at once, naming the flag; and `pulse` refuses a `since` that isn't a
+  time instead of reading it as none.
+
+## 0.6.7 (2026-11-11)
+
+What Hermes's review of 0.6.6 asked for, before its catalog lists Mnemos. Sessions keep the code they
+started with, so restart them after updating.
+
+- **Inside Hermes, the upkeep process gets only what it needs.** It was handed Hermes's whole
+  environment, every provider's key in it, and when one gateway served several profiles, a second
+  profile's upkeep ran on the first profile's provider and keys. Now the provider reads, through
+  `get_secret` and for the profile that is speaking, Mnemos's provider and model, the chosen
+  provider's key and no other, and Gemini's key only when meaning search uses Gemini, and hands the
+  process those, with what any process needs (where programs and home are, the language, a folder
+  for temporary files, proxies) and Mnemos's own settings, never a key.
+- **Hermes's memory-context tags are stripped in linear time.** The old pattern was quadratic on a
+  message with many `<` (4.6 s at 51 KB); it now matches Hermes's own bounded shape.
+- **The Hermes plugin needs 0.6.7** (`mnemos-continuity>=0.6.7,<0.7`), so what the catalog reviewed
+  and what Hermes installs stay close.
+
 ## 0.6.6 (2026-11-08)
 
 Mnemos can be installed from Hermes's plugin catalog, and it runs on mcp 2, which Hermes pins.

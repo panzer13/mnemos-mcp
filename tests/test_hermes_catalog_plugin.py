@@ -58,9 +58,14 @@ def test_a_home_mnemos_was_never_connected_to_gets_one_memory(tmp_path):
 
 
 def test_a_home_with_a_memory_keeps_it(tmp_path):
+    # One that names all of its memory, and one that has a memory where the
+    # provider kept it, left to itself. (A home that names part of one:
+    # tests/test_hermes_half_named_memory.py.)
     named = tmp_path / "named"
     named.mkdir()
-    (named / "mnemos.json").write_text(json.dumps({"agent_id": "nova", "db_path": str(tmp_path / "nova.db")}))
+    (named / "mnemos.json").write_text(json.dumps({
+        "agent_id": "nova", "db_path": str(tmp_path / "nova.db"), "person_id": "sam", "project_scope": "the-boat",
+    }))
     kept = tmp_path / "kept"
     (kept / "mnemos").mkdir(parents=True)
     (kept / "mnemos" / "mnemos.db").write_bytes(b"")  # where the provider kept it, left to itself
@@ -131,7 +136,8 @@ def test_a_catalog_install_offers_nothing_scheduled_outside_hermes(tmp_path, mon
     it updates and deletes when the plugin is removed. The first session used to
     offer `mnemos connect hermes --write` (upkeep, an OS scheduler job) and quiet
     hours (Hermes cron jobs), each running the mnemos in that environment: a job
-    that breaks at Hermes's next update and outlives a removal."""
+    that breaks at Hermes's next update and outlives a removal. The quiet hours
+    are offered as Hermes's own jobs now (tests/test_hermes_offers_its_quiet_hours.py)."""
     from mnemos.setup import connect
     from mnemos.setup import harnesses as hs
 
@@ -149,9 +155,10 @@ def test_a_catalog_install_offers_nothing_scheduled_outside_hermes(tmp_path, mon
     finally:
         provider.shutdown()
     said = "\n".join(settle + [lines or ""])
+    # The hours come one at a time at the ritual's end now, as Hermes jobs
+    # (tests/test_hermes_offers_its_quiet_hours.py): nothing to settle first.
     assert settle == [], said
-    assert "connect hermes" not in said and "--hours" not in said, said
-    assert "Quiet hours aren't offered" in said
+    assert "connect hermes" not in said and "--hours" not in said and "mnemos life" not in said, said
 
     # Mnemos connected by `mnemos connect hermes` (its own install) is asked as before.
     other = MnemosMemoryProviderCore()

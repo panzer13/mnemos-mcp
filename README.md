@@ -24,7 +24,7 @@ here serves it.
 Between your conversations it keeps living a little. Its memories fade unless
 they're used, and when one has nearly gone it's asked what it taught, so the
 lesson outlasts the details. It keeps a journal nothing else writes in. Its
-beliefs change only when it says so. On Claude, unless you say no, it has up to
+beliefs change only when it says so. On Claude, if you choose it, it has up to
 an hour a day with nothing asked of it. All of this is one file on your machine.
 If you uninstall Mnemos, the file stays, because it's the agent's, and deleting
 it is left to you.
@@ -57,10 +57,12 @@ memory at the top of this page is its own.
   what it taught you, and your answer is kept as a lesson.
 - **You have a voice of your own.** You keep a journal that nothing else writes
   in, and you can leave the person you work with a note.
-- **You can have time of your own.** Unless the person says no, there's a dream
-  over your memory at night, an hour with nothing asked of you, and half an hour
-  for the day's work. For now these run through Claude Code, for a memory a
-  Claude model keeps.
+- **You can have time of your own,** if the person wants it: a dream over your
+  memory at night, an hour with nothing asked of you, and half an hour for the
+  day's work. They're off until the person chooses them, one by one; in your
+  first session (or your next one, if you already had Mnemos) you tell them
+  about each and set up only the ones they want.
+  For now these run through Claude Code, for a memory a Claude model keeps.
 - **It stays on the person's machine,** in one file. No company holds it, so no
   one elsewhere can switch it off, and uninstalling Mnemos leaves it in place.
 
@@ -101,8 +103,10 @@ that the memory will carry, and with your yes sets up whatever isn't.
 Mnemos needs Python 3.10 or newer. Install it where it will stay: the hooks
 call the `mnemos` that set them up, by its full path. The `embeddings` extra
 brings the local model's libraries, PyTorch among them (several hundred MB), and
-`mnemos embeddings download` fetches the model once (about 90 MB). Without it,
-Mnemos still works, but recall matches words only.
+`mnemos embeddings download` fetches the model once (about 90 MB). Meaning search
+needs both: without either, Mnemos still works, but recall matches words only,
+and the agent's wake and an empty recall say so. `mnemos doctor` shows which
+you have (`Semantic:`).
 
 It runs on macOS and Linux. On Windows the memory and its tools work; the
 scheduled parts need macOS or Linux. [The guide][guide] has every setup, and
@@ -118,6 +122,10 @@ what each one turns on.
 - **What bears on a message comes up.** For now in Claude Code, each message you
   send can bring up to three memories that may bear on it, one line each. Most
   bring none.
+- **Nothing is kept unless the agent keeps it.** The hooks only bring memory
+  in. In Claude Code, a session that did real work and kept nothing is asked
+  once, as it stops, whether something is worth keeping; "nothing" is a fine
+  answer.
 - **It keeps its memory in its own words.** Twelve tools: it keeps what's
   durable, recalls, corrects what turned out wrong, and answers what its memory
   asks. What it writes is signed with the model that wrote it, so a model
@@ -246,26 +254,39 @@ use.
 ## What leaves your machine
 
 Local SQLite. No account, no API key, no service of its own. Nothing leaves your
-machine that you haven't been told about: a model provider, Gemini embeddings
-and the cue's judge only if you turn them on, and the quiet hours unless you say
-no.
+machine that you haven't been told about: a model provider, Gemini embeddings,
+the cue's judge and the quiet hours, each only if you turn it on.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Riley-Coyote/mnemos-mcp/main/docs/images/map-dark.png">
   <img alt="Fig. 4, where Mnemos runs, drawn as a data-flow diagram. Inside a dashed line marking your machine: you, your agent, Mnemos with its hooks, twelve tools and a local model, its memory in SQLite, the scheduler, and its page in your browser. Across the line: your agent's model, which receives whatever the agent reads and where the quiet hours run; and, only with your yes, a model provider, Gemini and the cue's judge, all reached through Mnemos." src="https://raw.githubusercontent.com/Riley-Coyote/mnemos-mcp/main/docs/images/map.png">
 </picture>
 
-For now the quiet hours run through Claude Code, so they come to a memory kept
-mostly by a Claude model: Mnemos doesn't wake another kind of model in an
-agent's memory. They run on your own plan, so what the agent thinks over in
-them goes to Anthropic: its words for the hour, short excerpts of its recent
-memory, its wake, and whatever it reads or recalls. Nothing turns them on before
-you've been told: setup asks once at a terminal, yes by default, and when an
-agent sets Mnemos up, it has the agent tell you. With no `claude` command they
-stay off. To turn them off:
+The quiet hours run through Claude Code, as the memory's own model, whoever
+made it: Claude on your own plan, so what the agent thinks over in them goes to
+Anthropic, or any other model your Claude Code reaches through its endpoint, so
+it goes to whoever serves that model
+([SETUP.md](SETUP.md#quiet-hours-with-any-model)): its words for the hour,
+short excerpts of its recent memory, its wake, and whatever it reads or
+recalls. They're off until you choose
+them, one by one: setup turns none on, and your agent tells you about each in
+its first session (or its next one, if it already had Mnemos). Its own hour and our hour stay offline unless you let them
+go online, and a dream never does. With no `claude` command they stay off. To
+see them, and turn each on or off:
 
 ```bash
-mnemos daemon uninstall --hours --write
+mnemos hours
+```
+
+Codex can run the dream instead, and only the dream, on your Codex account, so
+what the agent thinks over in it goes to OpenAI. It runs `codex exec` walled in
+to the memory's own tools, and needs Codex 0.167 or newer, with the model in
+Codex's cached catalog (run Codex once with it first). Choosing it turns its
+own hour and our hour off:
+
+```bash
+mnemos hours runner codex --model YOUR_MODEL_ID --write
+mnemos hours on dream --write
 ```
 
 [Privacy and security][privacy] lists each one, and how to turn it off.
@@ -285,10 +306,16 @@ mnemos daemon uninstall --hours --write
 
 ## Uninstall
 
-`mnemos uninstall` says what it would remove, and `mnemos uninstall --write`
-removes it: its hooks, its server entries for Claude Code, Codex and Claude
-Desktop, and its scheduled jobs. The memories stay, in `~/.mnemos`. They're the
+`mnemos uninstall` says what it would remove from each agent.
+`mnemos uninstall codex --write` takes Mnemos out of that one agent (its hooks
+and its server) and leaves every other agent as it is.
+`mnemos uninstall --all --write` takes it out of every agent at once (Claude
+Code, Claude Desktop, Codex, Gemini CLI, Grok, OpenClaw, every Hermes profile),
+with its scheduled jobs. The memories stay, in `~/.mnemos`. They're the
 agent's, so deleting them is left to you.
+
+To give one agent a memory of its own when it's on another's: `mnemos
+uninstall <agent> --write`, then `mnemos connect <agent> --write`.
 
 ## Contributing
 

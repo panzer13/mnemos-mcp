@@ -30,7 +30,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
-import os
 import re
 import secrets
 import socketserver
@@ -43,10 +42,13 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 from urllib.parse import unquote, urlsplit
 
-from .export import MOST_BYTES, UNFILED, Exporter
+from .export import UNFILED, Exporter, studio_picture
+
+if TYPE_CHECKING:
+    from ..simple_scope import MnemosScope
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +110,11 @@ def _inside_hermes() -> bool:
     Hermes's plugin rules: a plugin uses no other program's sign-in and keeps no
     key of its own outside Hermes, so from there the page changes neither the
     quiet hours (``claude -p``, on the person's own account, in the system's
-    scheduler) nor Jev (a key in a file): both are Claude Code's, and set there."""
+    scheduler) nor Jev (a key in a file): both are Claude Code's, and set there.
+    And a plugin keeps to its own data: from there the page writes only in its
+    own agent's memory, and shows no other agent's, nor the shared one, but in
+    Hermes's terminal, where it shows the other agents only to read
+    (``LogServer.reads_others``)."""
     from ..llm import host_secrets_active
 
     return host_secrets_active()
@@ -175,6 +181,189 @@ def minds_beside(home: Exporter) -> list[Exporter]:
     return found
 
 
+# Two of the page's acts, here so the page and ``mnemos interface`` (``read``, ``hours``) run the same code, with the
+# same limits and the same sentences. Each answers ``{"result": ...}`` or ``{"error": one plain sentence}``.
+
+
+def read_notes(scope: "MnemosScope", ids: object) -> dict:
+    """Mark these notes of the agent's read, each once (one already read
+    keeps its time), as `mnemos notes` marks the notes it shows: ``{"result":
+    the ids this marked}``. Ids that aren't the agent's notes here mark
+    nothing, and no store is ever made."""
+    from ..simple_runtime import MnemosRuntime
+
+    if (not isinstance(ids, list) or not ids or len(ids) > MOST_READ
+            or not all(isinstance(i, str) and i.strip() for i in ids)):
+        return {"error": f'"note_ids" is a list of the notes read, at most {MOST_READ}.'}
+    if not Path(scope.db_path).expanduser().is_file():
+        return {"result": []}
+    writer = MnemosRuntime(db_path=scope.db_path, agent_id=scope.agent_id, person_id=scope.person_id,
+                           project_scope=scope.project_scope, use_dedicated_model=False, marks_lived=False)
+    try:
+        marked = writer.mark_notes_read([i.strip() for i in ids])
+    except sqlite3.Error:
+        return {"error": "It couldn't be marked read just now."}
+    finally:
+        writer.close()
+    return {"result": marked}
+
+
+def quiet_hours(scope: "MnemosScope", request: dict, lock: "threading.Lock | None" = None) -> dict:
+    """Change the agent's quiet hours as the person set them, answered
+    ``{"result": what changed, in words}`` or ``{"error": one plain
+    sentence}``.
+
+    ``{"hours": {"mine": {"on", "at", "minutes", "online"}, ...}}`` names
+    the hours to change (any of the three) and, for each, only what changes:
+    on or off; when it starts (HH:MM); how long it may last (5 to 120
+    minutes); and for its own hour and our hour whether it may go online (a
+    dream never does). An hour not named is left exactly as it is. It goes
+    through the one way the hours change (``cli._hours_plan`` and
+    ``cli._hours_apply``), as `mnemos hours on|off ... --write` does, and
+    keeps that the person answered about their hours.
+
+    The older ``{"on", "mine", "ours", "dream"}`` (all three on at those
+    times, or all off) still does what `mnemos daemon install --hours
+    --write` and `mnemos daemon uninstall --hours --write` do for this scope.
+
+    What either prints is caught, never written to this process's own
+    output; ``lock`` keeps it to one change to the schedule at a time."""
+    if _inside_hermes():
+        return {"error": "Inside Hermes the quiet hours are Hermes's own scheduled jobs, so they're "
+                         "changed by asking the agent, not from this page."}
+    if "hours" in request:
+        return _hours_one_by_one(scope, request.get("hours"), lock)
+    return _hours_all_three(scope, request, lock)
+
+
+def _scope_args(scope: "MnemosScope", **more: object):
+    import argparse
+
+    return argparse.Namespace(db_path=scope.db_path, agent_id=scope.agent_id, person_id=scope.person_id,
+                              project_scope=scope.project_scope, **more)
+
+
+def _caught(change) -> tuple[bool, object, str, str]:
+    """Run ``change()``: whether it ended without raising, its answer, and
+    what it printed and printed as an error, each as one line. What it
+    prints is caught; anything it raises is one plain line, never a trace."""
+    import contextlib
+    import io
+
+    said, failed = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(said), contextlib.redirect_stderr(failed):
+        try:
+            answer, ended = change(), True
+        except Exception as exc:
+            answer, ended = None, False
+            failed.write(f"{exc}")
+    return ended, answer, " ".join(said.getvalue().split()), " ".join(failed.getvalue().split())
+
+
+HOUR_SETTINGS = ("on", "at", "minutes", "online")
+
+
+def _hours_one_by_one(scope: "MnemosScope", hours: object, lock: "threading.Lock | None") -> dict:
+    """``quiet_hours`` for ``{"hours": {...}}``: each named hour, one by one."""
+    import contextlib
+
+    from .. import cli
+    from ..setup import state
+
+    names = ", ".join(state.HOUR_KINDS)
+    if not isinstance(hours, dict) or not hours:
+        return {"error": f'"hours" names the hours to change ({names}), each with what changes.'}
+    for kind, change in hours.items():
+        if kind not in state.HOUR_KINDS:
+            return {"error": f"There's no hour called {kind!r}: they're {names}."}
+        if not isinstance(change, dict) or not change or set(change) - set(HOUR_SETTINGS):
+            return {"error": f'Each hour takes "on", "at", "minutes" or "online", and nothing else ({kind}).'}
+        name = cli.HOUR_NAMES[kind]
+        if "on" in change and not isinstance(change["on"], bool):
+            return {"error": f'"on" says whether {name} runs: true or false.'}
+        if "at" in change and state.parse_clock(change["at"]) is None:
+            return {"error": f'"at" is the time {name} starts, like 08:00.'}
+        low, high = state.MINUTES_RANGE
+        length = change.get("minutes", low)
+        if isinstance(length, bool) or not isinstance(length, int) or not low <= length <= high:
+            return {"error": f'"minutes" is how long {name} may last: a whole number from {low} to {high}.'}
+        if "online" in change and not isinstance(change["online"], bool):
+            return {"error": f'"online" says whether {name} may go online: true or false.'}
+        if change.get("online") is True and kind not in state.ONLINE_KINDS:
+            return {"error": "A dream never goes online."}
+
+    with lock or contextlib.nullcontext():
+        args = _scope_args(scope)
+        ended, now, _, wrong = _caught(lambda: state.hours_now(args.agent_id))
+        if not ended:
+            return {"error": wrong[:400] or "The quiet hours couldn't be read just now."}
+        turn: dict[str, bool] = {}
+        at: dict[str, tuple[int, int]] = {}
+        minutes: dict[str, int] = {}
+        online: dict[str, bool] = {}
+        for kind in state.HOUR_KINDS:
+            if kind not in hours:
+                continue
+            change = hours[kind]
+            if "on" not in change and not now[kind]["on"]:
+                return {"error": f"{cli.HOUR_NAMES[kind].capitalize()} is off: turn it on to change it."}
+            turn[kind] = change.get("on", now[kind]["on"])
+            if not turn[kind]:
+                continue  # an hour turned off keeps what it had for when it's on again
+            if "at" in change:
+                at[kind] = state.parse_clock(change["at"])
+            if "minutes" in change:
+                minutes[kind] = change["minutes"]
+            if "online" in change and kind in state.ONLINE_KINDS:
+                online[kind] = change["online"]
+        ended, plan, _, wrong = _caught(lambda: cli._hours_plan(args, turn, at=at, minutes=minutes, online=online))
+        if not ended:
+            return {"error": wrong[:400] or "The quiet hours couldn't be changed."}
+        if "error" in plan:
+            return {"error": plan["error"]}
+        if plan["schedule"] and not plan["ready"]:
+            return {"error": f"No hour can be turned on here: {cli._no_runner(plan['runner'])}."}
+        changes = cli._hours_changes(plan)
+        ended, failed, _, wrong = _caught(lambda: cli._hours_apply(plan, answered=True))
+        if not ended or failed:
+            return {"error": f"The quiet hours couldn't be changed: {failed or wrong}."[:400]}
+    said = " ".join(f"{line[0].upper()}{line[1:]}." for line in changes)
+    return {"result": said[:400] or "Nothing changed."}
+
+
+def _hours_all_three(scope: "MnemosScope", request: dict, lock: "threading.Lock | None") -> dict:
+    """``quiet_hours`` for the older ``{"on", "mine", "ours", "dream"}``."""
+    import contextlib
+
+    from .. import cli
+    from ..setup import state
+
+    on = request.get("on")
+    if not isinstance(on, bool):
+        return {"error": '"on" says whether the quiet hours run: true or false.'}
+    times: dict[str, tuple[int, int] | None] = {}
+    for key in ("mine", "ours", "dream"):
+        value = request.get(key)
+        if value in (None, ""):
+            times[key] = None
+            continue
+        match = CLOCK.match(value) if isinstance(value, str) else None
+        if not match:
+            return {"error": f'"{key}" is a time of day, like 08:00.'}
+        times[key] = (int(match.group(1)), int(match.group(2)))
+    args = _scope_args(
+        scope, daemon_command="install" if on else "uninstall", hours=True, write=True,
+        mine_at=times["mine"] if on else None, ours_at=times["ours"] if on else None,
+        dream_at=times["dream"] if on else None)
+    with lock or contextlib.nullcontext():
+        ended, code, said, failed = _caught(lambda: cli._cmd_daemon(args))
+        if ended and code == 0:
+            state.record_answered(scope.agent_id)  # the person set them, on the page or a host's
+    if not ended or code != 0:
+        return {"error": (failed or said)[:400] or "The quiet hours couldn't be changed."}
+    return {"result": said[:400]}
+
+
 class _Mind:
     """One mind the page can show: its exporter, and its documents as last made."""
 
@@ -199,15 +388,48 @@ class LogServer(ThreadingHTTPServer):
     # modules); Python's default backlog of 5 turns the rest away, and the browser reports ERR_SOCKET_NOT_CONNECTED.
     request_queue_size = 128
 
-    def __init__(self, exporter: Exporter, *, port: int = 0, token: str | None = None) -> None:
+    def __init__(self, exporter: Exporter, *, port: int = 0, token: str | None = None,
+                 reads_others: bool = False) -> None:
         self.exporter = exporter
+        # Inside Hermes, whether the minds beside this one are shown, only to read: a page
+        # opened in Hermes's terminal. Outside Hermes they always are, and are the person's.
+        self.reads_others = reads_others
         self.token = token or secrets.token_urlsafe(16)
         self.files = page_files()
         self._lock = threading.Lock()
         self._settings = threading.Lock()  # one change to the schedule at a time
         self._home = _Mind(exporter)
         self._others: tuple[float, dict[str, _Mind]] | None = None
+        # Inside Hermes, the profile it was opened for: the one Hermes told the
+        # provider then. Each request is answered on a thread of the page's
+        # own, where Hermes tells nothing, so what the page reads of Hermes's
+        # own (its scheduled jobs, for Settings) is that profile's, not the
+        # root's the environment may still name.
+        self.hermes_home = None
+        if _inside_hermes():
+            from ..integrations.hermes.scope import default_hermes_home
+
+            self.hermes_home = default_hermes_home()
+        # When the page was last asked for anything, by its own address: an open
+        # page asks every few seconds, so this says whether anyone has it open.
+        self.last_asked = time.monotonic()
         super().__init__(("127.0.0.1", port), _Handler)
+
+    def process_request_thread(self, request, client_address) -> None:  # type: ignore[no-untyped-def]
+        # Each request is answered on a thread of the page's own, which no
+        # profile's keys are bound to inside a host: it reads none of them
+        # (llm.outside_any_profile). The page searches and writes without one.
+        import contextlib
+
+        from ..llm import outside_any_profile
+
+        home = contextlib.nullcontext()
+        if self.hermes_home is not None:
+            from ..integrations.hermes.scope import running_for_home
+
+            home = running_for_home(self.hermes_home)
+        with outside_any_profile(), home:
+            super().process_request_thread(request, client_address)
 
     def server_bind(self) -> None:
         # HTTPServer.server_bind looks up this host's name, which can stall
@@ -236,6 +458,17 @@ class LogServer(ThreadingHTTPServer):
         from ..interface.person import Interface  # the writing runtime, only when someone writes
 
         mind = self.mind(agent)
+        if _inside_hermes() and (mind is not self._home or request.get("command") == "shared"):
+            # A Hermes agent's page writes in that agent's memory and no other's:
+            # the others belong to agents this profile doesn't run (its page in
+            # Hermes's terminal shows them, only to read), and the shared memory
+            # to all of them. (Until 0.6.7 it wrote in any of them.)
+            refused = "From inside Hermes this page writes only in this agent's own memory."
+            if request.get("command") == "shared":
+                refused += " An agent changes what it shared itself, with its own tools."
+            elif mind is not None:  # one the page shows, in Hermes's classic terminal
+                refused += " The other agents are only read here."
+            return {"error": refused}
         if mind is None:
             return {"error": "There's no such mind on this machine."}
         if request.get("command") == "shared":
@@ -276,50 +509,10 @@ class LogServer(ThreadingHTTPServer):
         return answer
 
     def _hours(self, request: dict, mind: _Mind) -> dict:
-        """Turn the agent's quiet hours on, at the times given (each HH:MM, or
-        its own default), or off: exactly what `mnemos daemon install --hours
-        --write` and `mnemos daemon uninstall --hours --write` do for this
-        scope, answered ``{"result": what it said}`` or ``{"error": ...}``."""
-        import argparse
-        import contextlib
-        import io
-
-        from .. import cli
-
-        if _inside_hermes():
-            return {"error": "The quiet hours run through Claude Code on your own account, so they're "
-                             "set from Claude Code, not from inside Hermes."}
-        on = request.get("on")
-        if not isinstance(on, bool):
-            return {"error": '"on" says whether the quiet hours run: true or false.'}
-        times: dict[str, tuple[int, int] | None] = {}
-        for key in ("mine", "ours", "dream"):
-            value = request.get(key)
-            if value in (None, ""):
-                times[key] = None
-                continue
-            match = CLOCK.match(value) if isinstance(value, str) else None
-            if not match:
-                return {"error": f'"{key}" is a time of day, like 08:00.'}
-            times[key] = (int(match.group(1)), int(match.group(2)))
-        scope = mind.exporter.scope
-        args = argparse.Namespace(
-            daemon_command="install" if on else "uninstall", hours=True, write=True,
-            mine_at=times["mine"] if on else None, ours_at=times["ours"] if on else None,
-            dream_at=times["dream"] if on else None,
-            db_path=scope.db_path, agent_id=scope.agent_id, person_id=scope.person_id,
-            project_scope=scope.project_scope)
-        said, failed = io.StringIO(), io.StringIO()
-        with self._settings, contextlib.redirect_stdout(said), contextlib.redirect_stderr(failed):
-            try:
-                code = cli._cmd_daemon(args)
-            except Exception as exc:  # anything else is one plain line, never a trace
-                code, _ = 1, failed.write(f"{exc}")
-        mind.forget()
-        if code != 0:
-            words = " ".join(failed.getvalue().split()) or " ".join(said.getvalue().split())
-            return {"error": words[:400] or "The quiet hours couldn't be changed."}
-        return {"result": " ".join(said.getvalue().split())[:400]}
+        """The quiet hours on or off, for this mind (``quiet_hours``)."""
+        answer = quiet_hours(mind.exporter.scope, request, self._settings)
+        mind.forget()  # the page reads them again on its next look
+        return answer
 
     def _jev(self, request: dict, mind: _Mind) -> dict:
         """Jev, the cue's judge, as the person sets it, one change at a time:
@@ -358,28 +551,11 @@ class LogServer(ThreadingHTTPServer):
         return {"result": said}
 
     def _read(self, ids: object, mind: _Mind) -> dict:
-        """Mark these notes of the agent's read, each once (one already read
-        keeps its time), as `mnemos notes` marks the notes it shows: ``{"result":
-        the ids this marked}``. Ids that aren't the agent's notes here mark
-        nothing, and no store is ever made."""
-        from ..simple_runtime import MnemosRuntime
-
-        if (not isinstance(ids, list) or not ids or len(ids) > MOST_READ
-                or not all(isinstance(i, str) and i.strip() for i in ids)):
-            return {"error": f'"note_ids" is a list of the notes read, at most {MOST_READ}.'}
-        if not mind.exporter.db.is_file():
-            return {"result": []}
-        scope = mind.exporter.scope
-        writer = MnemosRuntime(db_path=scope.db_path, agent_id=scope.agent_id, person_id=scope.person_id,
-                               project_scope=scope.project_scope, use_dedicated_model=False, marks_lived=False)
-        try:
-            marked = writer.mark_notes_read([i.strip() for i in ids])
-        except sqlite3.Error:
-            return {"error": "It couldn't be marked read just now."}
-        finally:
-            writer.close()
-        mind.forget()
-        return {"result": marked}
+        """The agent's notes the person read, marked for this mind (``read_notes``)."""
+        answer = read_notes(mind.exporter.scope, ids)
+        if "result" in answer:
+            mind.forget()
+        return answer
 
     def addressed_here(self, host: str) -> bool:
         """Whether a request names this server by the loopback address or
@@ -394,7 +570,13 @@ class LogServer(ThreadingHTTPServer):
         return self.others().get(agent)
 
     def others(self) -> dict[str, _Mind]:
-        """The other minds beside this one, looked for again at most once a minute."""
+        """The other minds beside this one, looked for again at most once a minute.
+        None inside Hermes but on a page opened in its terminal: anywhere else
+        the address of a Hermes agent's page is the agent's to hold (a bot's,
+        handed to whoever it talks to), and every other profile's memory, and
+        any other agent's on the machine, was to be read at it."""
+        if _inside_hermes() and not self.reads_others:
+            return {}
         with self._lock:
             now = time.monotonic()
             if self._others is None or now - self._others[0] >= MINDS_SECONDS:
@@ -464,12 +646,21 @@ class LogServer(ThreadingHTTPServer):
                     for item in life.get("studio") or []:   # its pictures are its own studio's
                         if item.get("picture"):
                             item["picture"] += f"?agent={quote(mind.exporter.scope.agent_id)}"
+                    if _inside_hermes():  # only read here: the page says whose notebook this is
+                        who["onlyReadIn"] = self._home_name()
                 version = memories.get("version")
                 if mind.memories is None or mind.memories[0] != version or version is None:
                     mind.memories = (version, _dumps(memories))
                 mind.documents = (now, _dumps(life))
             assert mind.memories is not None
             return mind.documents[1], mind.memories[1]
+
+    def _home_name(self) -> str:
+        """What the page calls this server's own mind."""
+        try:
+            return json.loads(self.documents()[0])["identity"]["name"] or self.exporter.scope.agent_id
+        except Exception:
+            return self.exporter.scope.agent_id
 
 
 def _agent(path: str) -> str | None:
@@ -498,6 +689,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json(HTTPStatus.FORBIDDEN, {"error": "The log answers only on 127.0.0.1."})
         if urlsplit(self.path).path != f"/{server.token}/act":
             return self._json(HTTPStatus.NOT_FOUND, {"error": "Not here."})
+        server.last_asked = time.monotonic()
         # A browser names the page a request comes from, and a site elsewhere can't send JSON here
         # without asking first, which this never answers: so only the log's own page writes.
         if self.headers.get("Origin", "") not in server.origins():
@@ -529,6 +721,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(HTTPStatus.FORBIDDEN, b"The log answers only on 127.0.0.1.\n", TYPES[".txt"], body)
         path = urlsplit(self.path).path
         base = f"/{server.token}"
+        if path == base or path.startswith(f"{base}/"):
+            server.last_asked = time.monotonic()  # asked by its own address, not by a stray caller
         if path in (base, f"{base}/", f"{base}/log"):
             return self._redirect(f"{base}/log/")
         if not path.startswith(f"{base}/"):
@@ -591,15 +785,10 @@ class _Handler(BaseHTTPRequestHandler):
         mind = self.server.mind(_agent(self.path))
         root = mind.exporter.studio_dir if mind else None
         kind = PICTURE_TYPES.get(Path(rel).suffix.lower())
-        if root is None or kind is None or any(part.startswith(".") for part in Path(rel).parts):
-            return self._send(HTTPStatus.NOT_FOUND, b"Not here.\n", TYPES[".txt"], body)
-        studio = os.path.realpath(root)
-        path = os.path.realpath(os.path.join(studio, rel))
-        if not path.startswith(studio + os.sep):
+        path = studio_picture(root, rel) if root is not None and kind is not None else None
+        if path is None:
             return self._send(HTTPStatus.NOT_FOUND, b"Not here.\n", TYPES[".txt"], body)
         try:
-            if not os.path.isfile(path) or os.path.getsize(path) > MOST_BYTES:
-                raise FileNotFoundError(rel)
             with open(path, "rb") as picture:
                 content = picture.read()
         except OSError:
@@ -640,14 +829,17 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def open_page(scope: dict[str, str | None], page: LogServer | None = None) -> tuple[str, LogServer | None]:
+def open_page(scope: dict[str, str | None], page: LogServer | None = None, *,
+              reads_others: bool = False) -> tuple[str, LogServer | None]:
     """What ``mnemos_page`` answers, and the page now open: ``page`` when one is, or
     a new one for ``scope``, started in a thread of its own on 127.0.0.1. One that
-    can't start, or can't read the memory, isn't opened: it says why in a sentence."""
+    can't start, or can't read the memory, isn't opened: it says why in a sentence.
+    ``reads_others``: inside Hermes, a new page shows the minds beside this one,
+    only to read (``LogServer.reads_others``)."""
     opened = page
     if opened is None:
         try:
-            opened = LogServer(Exporter.for_scope(**scope))
+            opened = LogServer(Exporter.for_scope(**scope), reads_others=reads_others)
         except OSError as exc:
             return f"The page couldn't start: {exc}", None
     try:

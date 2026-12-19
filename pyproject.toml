@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mnemos-continuity"
-version = "0.6.6"
+version = "0.8.0"
 description = "Continuity for the agent itself. An MCP server that gives an AI agent a memory of its own, written in its own words and kept on your machine, so it wakes as itself every session."
 readme = "README.md"
 license = "Apache-2.0"
@@ -117,6 +117,17 @@ packages = ["mnemos"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    # From Python 3.13 a SQLite connection collected unclosed says so, with
+    # itself as the warning's source, and pytest keeps every warning it
+    # records until the session ends. So the connection outlives its own
+    # finalizer and its files stay open, three for each one. The suite leaves
+    # a few hundred to the collector; under coverage, where they are collected
+    # late and while pytest is recording, the run passed 1,024 open files,
+    # where select() stops working (test_windows_hook_stdin, on Linux).
+    # Unrecorded, each closes when it is collected, as it always has.
+    "ignore:unclosed database:ResourceWarning",
+]
 markers = [
     "lived_time: runs on the agent's real lived days, not the suite's every day lived (see tests/conftest.py)",
 ]

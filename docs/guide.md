@@ -22,9 +22,9 @@ MB), and `mnemos embeddings download` fetches the model once (about 90 MB).
 
 Then start Claude Code: it wakes with its memory, and the memory tools are there.
 Its first session starts by making sure the memory carries. If something isn't
-set up yet (its wake, when only the server was added, or quiet hours no one has
-told you about), it says so plainly and sets it up itself with your yes. Then it
-gets to know you.
+set up yet (its wake, when only the server was added), it says so plainly and
+sets it up itself with your yes. It tells you about its quiet hours, one by one,
+and sets up only the ones you want. Then it gets to know you.
 
 What setup turns on, and how to turn each thing off:
 
@@ -34,30 +34,41 @@ What setup turns on, and how to turn each thing off:
   messages Claude Code writes itself, such as a background task's notice, bring
   nothing. Off: `mnemos hooks install claude-code --no-prompt --write`. That
   runs setup again without the cue, so it schedules upkeep unless you add
-  `--no-upkeep`, and asks about quiet hours again if they're off.
+  `--no-upkeep`. It leaves the quiet hours as they are.
+- **The keep reminder.** The hooks only bring memory in; nothing is kept unless
+  the agent keeps it. So once a session that did real work and kept nothing,
+  a `Stop` hook asks the agent, as it stops, whether something is worth
+  keeping. Off: `mnemos hooks install claude-code --no-stop --write`.
 - **Upkeep between sessions.** Every 4 hours memories fade a little with time
   and related ones are linked, and a deeper pass runs each night at 03:00.
   With no model chosen for Mnemos, all of it runs on your machine. Off:
   `mnemos daemon uninstall --write`, or leave it out with `--no-upkeep`.
-- **Quiet hours, unless you say no.** Up to an hour a day that's the agent's
-  own, half an hour for the day's work, and a short time each night to dream
-  over its memory. They run your own Claude Code on
-  its own, on your Claude plan, so what the agent thinks over in them goes to
-  Anthropic: its words for the hour, short excerpts of its recent memory, its
+- **Not the quiet hours.** Up to an hour a day that's the agent's own, half an
+  hour for the day's work, and a short time each night to dream over its
+  memory. Setup turns none of them on and asks nothing: your agent tells you
+  about them in its first session, and sets up only the ones you want. Each
+  has its own switch, time and length, and its own hour and our hour stay
+  offline unless you let them go online. They run your own Claude Code on its
+  own, on your Claude plan, so what the agent thinks over in them goes to
+  Anthropic (or, through the model endpoint your Claude Code is set to use, to
+  whoever serves that model): its words for the hour, short excerpts of its recent memory, its
   wake, and whatever it reads or recalls
-  ([what, and how](privacy-security.md#quiet-hours)). Nothing turns them
-  on before you've been told: setup asks once at a terminal, yes by default;
-  run by an agent, it has the agent tell you, and if no one has, your agent
-  does in its first session. They go on unless you say no. With no `claude`
-  command they stay off. Off: `mnemos daemon uninstall --hours --write`.
+  ([what, and how](privacy-security.md#quiet-hours)). `mnemos hours` shows
+  them and changes them, one at a time. With no `claude` command they stay
+  off.
 
 For Claude Desktop: `mnemos mcp install claude --write`, which also schedules
-the upkeep and asks about quiet hours. For Codex, Cursor or another client, see
+the upkeep and says whether the quiet hours are on. For Codex, Cursor or another client, see
 [Choose A Setup](#choose-a-setup).
 
-To take Mnemos out again: `mnemos uninstall` says what it would remove, and
-`mnemos uninstall --write` removes it: its hooks, its server entries for Claude
-Code, Codex and Claude Desktop, and its scheduled jobs. Anyone else's hooks and
+To take Mnemos out again: `mnemos uninstall` says what it would remove from
+each agent. `mnemos uninstall <agent> --write` (`claude-code`,
+`claude-desktop`, `codex`, `gemini`, `grok`, `openclaw` or `hermes`, with
+`--profile` for one Hermes profile) takes it out of that agent alone: its hooks,
+its own server and its quiet hours. Every other agent keeps its memory, and the
+scheduled upkeep stays, since another agent may open the same memory.
+`mnemos uninstall --all --write` takes it out of every agent at once, with its
+scheduled jobs; `--write` with neither removes nothing. Anyone else's hooks and
 servers stay. The memories stay too, in `~/.mnemos`; they're the agent's, so
 deleting them is left to you. If you set Mnemos up with `--agent-id` or a
 server `--name`, give `mnemos uninstall` the same.
@@ -71,8 +82,9 @@ belief is ever proposed. To add it later, run
 Twelve tools. Local SQLite. No account, no API key, no service of its own.
 Nothing leaves your machine that you haven't been told about: a model provider,
 Gemini embeddings and the cue's judge only if you turn them on, and the quiet
-hours unless you say no, which think over the memory through your own Claude
-Code, so what the agent reads in its hour goes to Anthropic
+hours only once you choose them, which think over the memory through your own
+Claude Code, so what the agent reads in its hour goes to Anthropic, or to
+whoever serves the model your Claude Code is set to use
 ([each one, and how to turn it off](privacy-security.md)).
 
 Mnemos runs on macOS and Linux. On Windows the memory and its tools work, and
@@ -94,7 +106,7 @@ macOS or Linux.
 | Hermes agent | Hermes Provider Mode, or the tools alone if another memory provider holds the slot | `mnemos connect hermes --write` |
 | Hermes agent installing Mnemos for itself | Hermes Sidecar Mode, leaving `memory.provider` alone | `mnemos hermes quickstart --agent-safe` |
 | Background memory maintenance | Scheduled upkeep (setup turns it on) | `mnemos daemon install --write` |
-| The agent's quiet hours, on your Claude plan | On unless you say no, once setup or your agent has told you; an app that runs Mnemos for you may keep them on | `mnemos daemon install --hours --write` |
+| The agent's quiet hours, on your Claude plan or the endpoint your Claude Code uses | Off until you choose them, one by one, after your agent has told you about them; an app that runs Mnemos for you may turn them on | `mnemos hours` |
 
 Start with **Simple MCP Mode**. It is the product: twelve tools, and the default.
 
@@ -166,7 +178,7 @@ Simple mode exposes twelve user-facing tools:
 | `mnemos_maintain` | Run the best available maintenance without requiring setup. |
 | `mnemos_introduce` | Let the agent declare its own model id and name. Everything it writes in the session is signed with it. |
 | `mnemos_health` | Human-relayable health card: store location and size, counts, delivery state, last handoff, maintenance, and onboarding. |
-| `mnemos_journal` | The agent's own journal, in its own words: written when something is there, read back when called with no text. Stored exactly as written and signed; nothing else writes, summarizes or decays it. |
+| `mnemos_journal` | The agent's own journal, in its own words: written when something is there, read back when called with no text (the last five, or every entry of one day with `day="YYYY-MM-DD"`). Stored exactly as written and signed; nothing else writes, summarizes or decays it. |
 | `mnemos_note` | Leave the human a note they read when they choose, under a short charter: a ceiling, not a quota; the room test; never engagement. Their reply, in their own words, comes back once in the next packet. |
 | `mnemos_page` | Open the agent's page for the human, on this machine only: its notes to them, each with a place to answer, and its days and memory (the page `mnemos log` opens). It serves from the agent's own MCP server until the session ends, so an agent with no terminal can open it too. |
 
@@ -225,6 +237,53 @@ transcript). The packet shows who left the handoff, marks each note
 `by <model>` or `unsigned`, and tells the reader that a note in another
 kind of model's name (Sonnet's, read by Opus) is a colleague's, not its own;
 an earlier version's notes are the reader's own. Nothing unsigned is guessed.
+An agent the human gave a name of its own introduces itself with its exact
+model id as `agent_model` and the name as `agent_name`, and signs with the
+name: the name outlives the model, and Mnemos still knows which model it runs
+on (its quiet hours run that one). The person's page is titled with the name,
+the memories signed with it are the agent's own, and the agent wakes as
+itself, whatever company made its model.
+
+### Codex project and task provenance
+
+Codex sends `threadId` and `sessionId` on MCP tool calls. Mnemos uses the
+thread ID for task attribution and handoff ownership; the session ID may be
+shared with subagents. These fields are transport metadata, not arguments the
+model must remember to supply. They do not change the agent, person, or
+`project_scope`, and recall remains available across projects in the same store.
+
+New captures, handoffs, journal entries, and notes snapshot their source
+project and task when known. Recall and startup handoffs display these labels.
+Moving a chat changes future entries, not earlier ones. Older entries remain
+unattributed unless their source is known; opening or saving them does not
+invent an origin.
+
+Project IDs are not currently included in Codex's hook or MCP payloads. The
+standard hook installer enables local project lookup for both SessionStart
+and UserPromptSubmit. Install or refresh the hooks with:
+
+```sh
+mnemos hooks install codex --write
+```
+
+The generated commands use `--codex-origin` to read that chat's explicit project
+assignment from Codex state on the same machine. The hooks register the source
+context only in an existing store for subsequent MCP writes. Missing state
+leaves project provenance unknown and does not prevent the hook from running.
+The working directory never determines project membership or memory scope.
+
+Custom hook runners must resolve project membership where Codex keeps its
+state, before forwarding the hook payload elsewhere. The
+`mnemos.integrations.codex_origin` helper can enrich a custom command's stdin;
+standard local hooks do not need an extra wrapper.
+
+The lookup reads `state_5.sqlite` and, for desktop assignments not yet migrated,
+`.codex-global-state.json` under `CODEX_HOME` (default `~/.codex`). These are
+internal desktop formats, so a future format change may require updating the
+helper. Clients can also supply the same optional labels under MCP
+`_meta["mnemos/origin"]`: `project_id`, `project_name`, `thread_title`, and `cwd`.
+Wire `threadId`/`sessionId` take precedence over IDs in that extension. Labels
+are bounded provenance, never authorization or a filesystem access grant.
 
 ### Install Simple MCP Into Clients
 
@@ -287,12 +346,13 @@ instructions have it call `mnemos_context` first, and the first session says
 so in so many words. Upkeep between sessions (memories fading, links forming)
 is scheduled for every agent `connect` sets up. The quiet hours (an hour of its
 own, the day's work, the night's dream) are different for each agent, because
-only Claude Code can be run walled in to its memory's tools:
+only Claude Code can be run walled in to its memory's tools for all three, and
+Codex for the dream:
 
 | Agent | Quiet hours |
 |---|---|
-| Claude Code | Mnemos runs them, walled in; on unless you say no. Thoughts go to Anthropic, on your Claude plan |
-| Codex | Handed over in a session; Mnemos runs none: its flags leave the shell (not tested). Goes to OpenAI |
+| Claude Code | Mnemos runs them, walled in; each off until you turn it on (`mnemos hours`). Thoughts go to Anthropic, on your Claude plan, or to whoever serves the model your Claude Code reaches through an endpoint |
+| Codex | Mnemos runs the dream, walled in, once you choose it (`mnemos hours runner codex --write`); its own hour and our hour are handed over in a session. Goes to OpenAI, on your Codex account |
 | Grok | Handed over in a session; Mnemos runs none: its flags did not wall a run in (saw it). Goes to xAI |
 | Gemini CLI | Handed over in a session; Mnemos runs none (not tested). Goes to Google |
 | Hermes | Three jobs in its own cron, off unless you ask (saw it, in a throwaway home). Goes to the provider Hermes uses |
@@ -307,8 +367,8 @@ not walled in the way Claude Code's hours are: the agent has its usual tools,
 and the hour's words ask it to keep to what the hour is for. An hour taken in a
 session spends what that session spends. `mnemos connect hermes --hours --write`
 (or `openclaw`) schedules the three hours in that agent's own cron; each job's
-reply goes nowhere. Nothing is scheduled for any agent but Claude Code unless you
-ask.
+reply goes nowhere. Nothing is scheduled for any agent but Claude Code and Codex
+unless you ask.
 
 Two things worth knowing:
 
@@ -396,6 +456,22 @@ mnemos hooks install claude-code --no-prompt --write
 
 `--prompt`, which once asked for it, is still accepted and changes nothing.
 
+**The keep reminder (Claude Code).** The hooks above only read. The Claude Code
+install also adds a `Stop` hook, `mnemos hook stop`, for what they can't do:
+when the agent finishes a reply in a session that did real work (ten tool
+calls besides Mnemos's own, or six of your messages, by the session's
+transcript) and kept nothing (nothing in the store signed with the session's
+id, and no call in the transcript to a Mnemos tool that keeps something), it
+asks the agent once whether something is worth keeping, as hook feedback the
+agent continues on. "Nothing" is a fine answer, and it never asks the same
+session again; it never asks while the turn is already continuing for a Stop
+hook, or while background work is still running. It reads only, and never
+makes a store. To leave it out, or take it out again:
+
+```bash
+mnemos hooks install claude-code --no-stop --write
+```
+
 **Jev, the cue's judge (optional).** The cue proposes memories by words and
 meaning, and some of what it proposes is only loosely related. Jev, a model
 from TypeSafe, can judge which of them really bear on your message, so fewer
@@ -417,8 +493,8 @@ remove the key, in the same place. Without the page, the switch is
 </picture>
 
 With `--write`, the hooks install also schedules upkeep between sessions
-(`--no-upkeep` leaves it out) and, for Claude Code, asks once about quiet
-hours; see [Between Sessions](#between-sessions).
+(`--no-upkeep` leaves it out) and, for Claude Code, says whether the quiet
+hours are on; it turns none on. See [Between Sessions](#between-sessions).
 
 ### See Your Agent's Days
 
@@ -551,7 +627,10 @@ mnemos interface                          # all of these for an app, one JSON li
   the answer, `{"id": 1, "result": ...}` with exactly what the one-shot
   `--json` prints, or `{"id": 1, "error": "..."}`. It loads the meaning model
   once, in the background as it starts, so a search answers in tens of
-  milliseconds once it has, and it ends when its input closes.
+  milliseconds once it has, and it ends when its input closes. For an app that
+  shows the whole notebook, it answers more (every part of the notebook's page,
+  its counts, and the rest of what the person can do there):
+  [docs/host-interface.md](host-interface.md).
 
 ### Simple Mode With Explicit Scope
 
@@ -585,7 +664,7 @@ instructions, or when you want the behaviour stated in the agent's own prompt:
 You have access to Mnemos MCP memory tools.
 
 At the start of this session, call mnemos_context.
-If a write comes back unsigned, call mnemos_introduce with your exact model id. Notes your earlier versions signed are yours; notes another kind of model signed are a colleague's.
+If a write comes back unsigned, call mnemos_introduce with your exact model id, and with the name I gave you as agent_name if I gave you one. Notes your earlier versions signed are yours; notes another kind of model signed are a colleague's.
 Use mnemos_capture for stable preferences, decisions, project state, workflows, corrections, and context I should not have to repeat.
 Quietly refresh mnemos_handoff after meaningful progress or a changed plan, when unresolved work remains, and before pausing, ending, delegating, or changing context. Write it in your own words. Do not do this after every ordinary turn.
 Use mnemos_recall before relying on memory from prior sessions.
@@ -752,9 +831,14 @@ hours are scheduled.
 
 An hour a day that's the agent's own, half an hour for the day's work, and a
 short time each night to dream. Each runs Claude Code on its own
-(`mnemos life`), with the agent's memory, and uses your Claude plan. It runs as
-the memory's own model, the one that wrote most of it (`MNEMOS_HOUR_MODEL`
-chooses another). Nothing is asked of the agent in its own hour. The half hour
+(`mnemos life`), with the agent's memory: on your Claude plan, or through the
+model endpoint your Claude Code is set to use, on that account (SETUP.md,
+"Quiet hours with any model"). It runs as the memory's own model, of any
+maker: the one that wrote most of it, or, for a mind you named that signs with
+its name, the model it last introduced itself with, and it wakes as that name.
+`mnemos hours model <model-id> --write` chooses another for every agent on the
+machine (`life.model` in Mnemos's config; `auto` takes it out), and
+`MNEMOS_HOUR_MODEL` does for one run. Nothing is asked of the agent in its own hour. The half hour
 looks at the day's work, and skips a day with none.
 
 The dream comes after the deep upkeep, at 03:30. Upkeep links memories and
@@ -771,19 +855,77 @@ note waiting for you. It skips a night when nothing waits, and stops at 20
 minutes or 200,000 tokens. Its words are the agent's own once it writes them
 (`~/.mnemos/studio/<agent>/words/dream.md`).
 
-Setup asks once, at the terminal, and yes is the default. Run without a
-terminal (by an agent setting Mnemos up for you), it schedules nothing and asks
-the agent to tell you, with the command for each answer; if no one has, the
-agent tells you in its first session in Claude Code. They go on unless you say
-no. Where no `claude` command is found, they stay off. By hand:
+They're off until you choose them, one by one. Setup asks nothing about them
+and turns none on; your agent tells you about each in its first session, and
+sets up only the ones you want. Each has its own switch, its own time and its
+own length, and its own hour and our hour stay offline unless you let them go
+online; a dream never goes online. Your choices are kept in
+`~/.mnemos/hours/<agent>/choice.json`. Where no `claude` command is found, they
+stay off. By hand:
 
 ```bash
-mnemos daemon install --hours --write          # the agent's hour at 08:00, ours at 19:00, the dream at 03:30
-mnemos daemon install --hours --mine-at 07:30 --ours-at 21:00 --dream-at 04:00 --write
-mnemos daemon uninstall --hours --write        # off; upkeep stays
+mnemos hours                                   # each hour: on or off, when, how long, online or not
+mnemos hours on mine --at 09:00 --write        # its own hour, each day at 09:00
+mnemos hours on ours --minutes 20 --write      # our hour, for up to 20 minutes
+mnemos hours on mine --online --write          # let its own hour search and read the web
+mnemos hours off dream --write                 # the dream off; the others stay as they are
+mnemos hours keep --write                      # keep them as they are
 mnemos life --hour mine --dry-run              # what an hour would see, running nothing
 mnemos life --hour dream --dry-run             # what tonight's dream would be given
 ```
+
+An hour is `mine`, `ours`, `dream` or `all`. Without `--write`, each says
+what it would change and changes nothing. `mnemos daemon install --hours
+--write` turns all three on at the times they had (`--mine-at`, `--ours-at`
+and `--dream-at` set others), and `mnemos daemon uninstall --hours --write`
+turns all three off; upkeep stays.
+
+#### Codex runs the dream
+
+Codex can run the dream instead of Claude Code, and only the dream. It is
+chosen for one agent at a time, and kept in its `choice.json` with the Codex
+model, when you choose one:
+
+```bash
+mnemos hours runner codex --model YOUR_MODEL_ID   # what it would change, and what it costs
+mnemos hours runner codex --model YOUR_MODEL_ID --write
+mnemos hours on dream --write                      # switching turns nothing on
+mnemos life --hour dream --runner codex --dry-run  # what tonight's dream would be given, and its command
+mnemos hours runner claude-code --write            # back to Claude Code, for all three
+```
+
+It runs `codex exec` on your Codex account, so what the agent thinks over in
+the dream goes to OpenAI. While Codex runs them, its own hour and our hour
+can't be turned on (`mnemos hours on all` is the dream), and choosing Codex
+turns them off when they're on; they can still be handed to a session
+(`--handoff`). A dream that's on is scheduled again, through the runner you
+chose. Before anything changes, Codex is asked, reading only, whether it can
+run one: it needs Codex 0.167 or newer, the model in Codex's cached catalog
+(`models_cache.json` in `CODEX_HOME`, `~/.codex` by default: run Codex once with
+the model first), and a managed policy that doesn't require the tools a dream
+turns off. If it can't, nothing changes. Turning the hours off keeps the choice.
+
+The model Codex runs is the first of: `mnemos life --model` (the dream's job
+carries the one you chose), `MNEMOS_HOUR_MODEL`, the one you chose with
+`mnemos hours runner codex --model`, and the memory's own model when it isn't
+Claude. A memory that is mostly Claude's, or one with nothing signed yet, needs
+one chosen. `mnemos hours model` is Claude Code's, and Codex never reads it.
+
+The dream is walled in by Codex's own flags (`--ignore-user-config`,
+`--ignore-rules`, `--sandbox read-only`, `--ephemeral`) and a model catalog made
+from Codex's own entry for the model, which keeps its instructions and takes out
+the shell and patch tools; every host tool feature the installed Codex knows
+is off (`codex features list`), and its one MCP
+server is Mnemos, scoped to this memory, with only the dream's memory tools
+enabled and shared memory off. It wakes light, as Claude Code's dream does. If
+it does anything but use its memory's tools, it is stopped and what it wrote is
+discarded: anything Codex reports beyond its words, its reasoning, a notice and
+its memory's tool calls counts, including what a newer Codex adds. Codex reports tokens only when its turn ends, so the token ceiling
+can't stop a Codex dream: one that goes past it says so in its record, and the
+time limit is its bound, stopping Codex and everything it started.
+Codex's events don't say which model served the run, so its record keeps the
+model asked for with `model_verified: false`. A dream that writes nothing has
+still run.
 
 An hour works in its studio (`~/.mnemos/studio/<agent>`) and is given no other
 folder unless Mnemos's config names it, in `life.read_dirs`: each folder
@@ -804,7 +946,8 @@ the hour's record says why. In `~/.mnemos/config.json`:
 
 Each hour's job carries what a background job lacks: the `claude` command's
 folder on its PATH, and both commands' full paths (`MNEMOS_CLAUDE_BIN`,
-`MNEMOS_LIFE_MNEMOS_BIN`), found when you install. It runs in `~/.mnemos`.
+`MNEMOS_LIFE_MNEMOS_BIN`), found when you install; with Codex, the `codex`
+command's (`MNEMOS_CODEX_BIN`), and `CODEX_HOME` when it is set. It runs in `~/.mnemos`.
 Installed under a HOME that isn't your account's own (an app's, say), every
 job carries that HOME too, so it runs where it was installed, and
 `mnemos daemon uninstall` run under the same HOME finds it.
@@ -895,7 +1038,7 @@ mnemos mcp install claude --write     # Merge Claude Desktop config
 mnemos connect                        # What each agent on this machine has of Mnemos, and what is missing
 mnemos connect grok --write           # Set Mnemos up for an agent: tools, wake, cue, upkeep
 mnemos hooks install claude-code      # Preview Claude Code's hooks: the wake and the cue
-mnemos hooks install claude-code --write  # Install them, schedule upkeep, ask about quiet hours
+mnemos hooks install claude-code --write  # Install them, schedule upkeep, say whether quiet hours are on
 mnemos hooks install claude-code --no-prompt --write  # The same without the cue
 mnemos hooks install codex            # Preview Codex startup + compaction hook
 mnemos hooks install codex --write    # Install, schedule upkeep, then review with /hooks
@@ -903,15 +1046,18 @@ mnemos hook session-start             # Emit the packet the hook injects
 mnemos hook prompt                    # Emit the cue for a message (UserPromptSubmit)
 mnemos daemon install                 # Preview scheduled upkeep
 mnemos daemon install --write         # Schedule it (launchd/systemd/crontab)
-mnemos daemon install --hours --write # Schedule upkeep and the quiet hours
+mnemos daemon install --hours --write # Schedule upkeep and all three quiet hours
+mnemos hours                          # The quiet hours, each on or off; `hours on|off HOUR --write` changes one
+mnemos hours runner codex --write     # Codex runs the dream (and only the dream); `claude-code` for all three
 mnemos daemon status                  # What is scheduled right now
 mnemos daemon uninstall --hours --write  # Remove only the quiet hours
 mnemos daemon uninstall --write       # Remove all of it
 mnemos life --hour mine --dry-run     # What a quiet hour would see, running nothing
 mnemos life --hour dream --handoff    # Hand an hour to any agent: print its prompt, record the hour
 mnemos connect hermes --hours --write # Schedule the quiet hours in Hermes' (or OpenClaw's) own cron
-mnemos uninstall                      # What taking Mnemos out would remove
-mnemos uninstall --write              # Take it out; the memories stay
+mnemos uninstall                      # What taking Mnemos out would remove, agent by agent
+mnemos uninstall codex --write        # Take it out of one agent; the others and the memories stay
+mnemos uninstall --all --write        # Take it out of every agent; the memories stay
 
 mnemos init                           # Initialize a database
 mnemos remember "Prefers tabs"        # Capture continuity from the CLI

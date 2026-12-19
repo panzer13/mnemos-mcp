@@ -16,6 +16,67 @@ except ImportError:  # pragma: no cover - mcp is a core dependency
     pass
 
 
+_THIS_MACHINE = {None, "", "127.0.0.1", "::1", "localhost", "0.0.0.0", "::"}
+
+
+@pytest.fixture(autouse=True)
+def _nothing_leaves_this_machine(monkeypatch):
+    """No test reaches past this machine.
+
+    A test stands in a made-up key for a provider's and sees that nothing is
+    sent with it. When what it guards against is there after all (the fix
+    switched off to see the test fail, 2026-11-09), the words it made up went
+    to the real provider, with the made-up key. A name looked up or a
+    connection opened anywhere but here is refused in the test's own process,
+    before anything leaves. A process a test starts is its own to keep here.
+
+    And the test fails for it, whatever became of the refusal: code that
+    reaches out is often code that carries on when it can't (a provider's
+    client behind ``except Exception``), so a refusal alone was swallowed and
+    the test passed, having tried.
+    """
+    import socket
+
+    connect, connect_ex = socket.socket.connect, socket.socket.connect_ex
+    look_up, by_name = socket.getaddrinfo, socket.gethostbyname
+    reached: list[str] = []
+
+    def here(host) -> bool:
+        host = host.decode() if isinstance(host, bytes) else host
+        return host in _THIS_MACHINE or (isinstance(host, str) and host.startswith("127."))
+
+    def refuse(what: str, host, error=OSError):
+        reached.append(f"{what} {host}")
+        raise error(f"a test {what} {host}: tests stay on this machine")
+
+    def connect_here(self, address):
+        if isinstance(address, tuple) and not here(address[0]):
+            refuse("reached for", address[0])
+        return connect(self, address)
+
+    def connect_ex_here(self, address):
+        if isinstance(address, tuple) and not here(address[0]):
+            refuse("reached for", address[0])
+        return connect_ex(self, address)
+
+    def look_up_here(host, *args, **kwargs):
+        if not here(host):
+            refuse("looked up", host, socket.gaierror)
+        return look_up(host, *args, **kwargs)
+
+    def by_name_here(host):
+        if not here(host):
+            refuse("looked up", host, socket.gaierror)
+        return by_name(host)
+
+    monkeypatch.setattr(socket.socket, "connect", connect_here)
+    monkeypatch.setattr(socket.socket, "connect_ex", connect_ex_here)
+    monkeypatch.setattr(socket, "getaddrinfo", look_up_here)
+    monkeypatch.setattr(socket, "gethostbyname", by_name_here)
+    yield
+    assert not reached, f"reached past this machine, whatever became of the refusal: {reached}"
+
+
 @pytest.fixture(autouse=True)
 def _isolate_mnemos_env(monkeypatch, tmp_path_factory):
     """No developer's real environment bleeds into tests.
@@ -60,6 +121,9 @@ def _isolate_mnemos_env(monkeypatch, tmp_path_factory):
         # session's answerer: a test run inside a session would otherwise
         # look for that session's server.
         "CLAUDE_PID",
+        # Whether someone is there for the session (the keep reminder asks
+        # only then): a suite run from `claude -p` would otherwise hear none.
+        "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_ENTRYPOINT",
         # The marks of an agent's own shell: `mnemos remember` keeps the
         # agent's words under them and the person's words without them, so a
         # suite run from Claude Code would take the agent's path everywhere
@@ -78,10 +142,23 @@ def _isolate_mnemos_env(monkeypatch, tmp_path_factory):
         "MNEMOS_HOUR_ID",
         # A host app's budget for the one hour it runs: from a developer's
         # shell, every hour in the suite would have it.
-        "MNEMOS_HOUR_MINUTES", "MNEMOS_HOUR_TOKEN_CEILING",
+        "MNEMOS_HOUR_MINUTES", "MNEMOS_HOUR_TOKEN_CEILING", "MNEMOS_HOUR_MODEL",
+        # Where a developer's Claude Code reaches its model: a session run
+        # through a gateway or proxy would otherwise give every hour in the
+        # suite an endpoint (mnemos/life.py, ENDPOINT_ENV).
+        "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_SMALL_FAST_MODEL",
+        "ANTHROPIC_CUSTOM_HEADERS", "API_TIMEOUT_MS",
     ):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("MNEMOS_DISABLE_DOTENV", "1")
+    # The suite reads the same with the embeddings extra and without (CI runs
+    # it both ways): while recall matches words only, the wake and an empty
+    # recall each add a line saying so, unless this is off. The processes a
+    # test starts with this environment inherit it; one that builds its own
+    # sets it there. tests/test_meaning_off_is_said.py turns it back on.
+    monkeypatch.setenv("MNEMOS_WORDS_ONLY_NOTICE", "off")
     # Automatic maintenance runs in the call that asks for it, as it did before
     # it moved to a background process: the suite checks what a cycle did right
     # after the call, and a process of its own would still be writing a store
@@ -262,3 +339,16 @@ def retriever(store):
     """Create a ReactiveRetriever."""
     from mnemos.retrieval.reactive import ReactiveRetriever
     return ReactiveRetriever(store)
+
+
+@pytest.fixture(autouse=True)
+def _no_backup_keeps_a_memory_held():
+    """A backup of Hermes leaves a read open on the memory it names until its
+    process ends (``_hold_still_for_a_backup``). A test's process goes on to
+    the next test, so the read is let go here."""
+    yield
+    import sys
+
+    hermes = sys.modules.get("mnemos.integrations.hermes.provider")
+    if hermes is not None:
+        hermes._let_go_of_backups()

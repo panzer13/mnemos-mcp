@@ -19,6 +19,9 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Callable, Protocol, runtime_checkable
 
 logger = logging.getLogger("mnemos.llm")
@@ -344,6 +347,26 @@ def host_secrets_active() -> bool:
     return _host_secrets is not None
 
 
+# A thread of Mnemos's own inside a host belongs to no profile. Hermes binds a
+# profile's keys to the task it runs for that profile. A thread Mnemos starts
+# itself (its page's server, answering a browser) is outside every one, and a
+# read from there falls back to the process's own environment, which in a
+# process that serves several profiles is another profile's.
+_outside_any_profile: ContextVar[bool] = ContextVar("mnemos_outside_any_profile", default=False)
+
+
+@contextmanager
+def outside_any_profile() -> Iterator[None]:
+    """What a thread of Mnemos's own does inside a host: every setting and key
+    the host hands out reads as unset there, so nothing it does reaches a
+    provider, on anyone's key. Outside a host this changes nothing."""
+    token = _outside_any_profile.set(True)
+    try:
+        yield
+    finally:
+        _outside_any_profile.reset(token)
+
+
 def _dotenv_disabled() -> bool:
     if _host_secrets is not None:
         return True
@@ -381,6 +404,8 @@ def _find_env_key(key_name: str) -> tuple[str, str]:
     them out. ("", "") when it is nowhere Mnemos looks. `mnemos doctor` says
     where."""
     if _host_secrets is not None:
+        if _outside_any_profile.get():
+            return "", ""
         try:
             val = str(_host_secrets(key_name) or "").strip()
         except Exception:  # Hermes refuses a read outside a profile's scope
@@ -455,6 +480,13 @@ def _load_openclaw_openrouter_key() -> str:
 # Answers to "which provider?" that mean none, and the providers Mnemos knows.
 _NO_PROVIDER = frozenset({"", "none", "off", "no", "skip", "local", "rule-based"})
 _PROVIDERS = frozenset({"claude-cli", "claude_cli", "subscription", "openrouter", "anthropic", "openai"})
+# The one key each provider is reached with (``_create_client_unchecked`` reads
+# it): the only key a process started for upkeep inside a host is handed.
+PROVIDER_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+}
 # The providers that are another program on this machine, signed in to its own account.
 _CLI_PROVIDERS = frozenset({"claude-cli", "claude_cli", "subscription"})
 _WARNED: set[str] = set()
@@ -485,7 +517,12 @@ def chosen_provider() -> str:
         try:
             from .config.loader import load_config
 
-            llm = load_config().get("llm")
+            # Inside a host, the file's choice alone. The environment there is
+            # the gateway's, set for the profile it was started for, and it
+            # overrides the file (MNEMOS_LLM_PROVIDER reads as llm.provider):
+            # the host has just said the profile speaking chose nothing, and
+            # another profile's choice isn't its own.
+            llm = load_config(env_prefix=None if _host_secrets is not None else "MNEMOS_").get("llm")
         except Exception:
             llm = None
         if isinstance(llm, dict):

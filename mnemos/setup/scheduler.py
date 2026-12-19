@@ -7,11 +7,15 @@ schedule them was OpenClaw's cron templates, which most users do not have.
 Setup schedules this upkeep by default (``JOBS``). With no model chosen for
 Mnemos it runs local passes only.
 
-The quiet hours (``HOUR_JOBS``, mnemos/life.py) are scheduled only when asked
-for: yes to setup's one question, or ``mnemos daemon install --hours``. They
-run the person's own Claude Code on its own, on their Claude plan, so what
-the agent thinks over in them goes to Anthropic (docs/privacy-security.md,
-"Quiet Hours").
+The quiet hours (``HOUR_JOBS``, mnemos/life.py) are scheduled only when the
+person chooses them, one by one (``mnemos hours``, or the page's Settings), or
+all three with ``mnemos daemon install --hours``. Setup schedules none. They
+run the person's own Claude Code on its own: on their Claude plan, so what the
+agent thinks over in them goes to Anthropic, or through the model endpoint
+their Claude Code is set to use, so it goes to whoever serves that model
+(docs/privacy-security.md, "Quiet Hours"). A job's environment carries no
+endpoint or key: the runner reads them when the hour starts
+(``state.endpoint_env``).
 
 Two jobs an earlier install scheduled are retired, and installing or
 uninstalling removes them (``RETIRED_JOBS``): the substrate tick and the
@@ -40,6 +44,8 @@ import sys
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from .state import DEFAULT_AT
 
 
 @dataclass(frozen=True)
@@ -100,28 +106,30 @@ JOBS: tuple[SchedulerJob, ...] = (
 # work; "dream" is a short time each night, after the deep upkeep at 03:00, for
 # what in its memory needs a mind, which the runner skips when nothing waits.
 # Each runs the person's own Claude Code on its own (`claude -p`), on
-# their Claude plan, and what the agent thinks over in it goes to Anthropic,
-# so they are scheduled only when asked for: yes to setup's one question, or
-# `mnemos daemon install --hours` (an app that runs Mnemos for people may keep
-# them on).
+# their Claude plan or through the model endpoint their Claude Code uses, and
+# what the agent thinks over in it goes to Anthropic or whoever serves that
+# model, so each is scheduled only when the person chooses it (`mnemos hours on`, the
+# page's Settings, or all three with `mnemos daemon install --hours`, which an
+# app that runs Mnemos for people may use). Their times and lengths when the
+# person hasn't said are in state.DEFAULT_AT and state.DEFAULT_MINUTES.
 HOUR_JOBS: tuple[SchedulerJob, ...] = (
     SchedulerJob(
         name="hour-mine",
         args=("life", "--hour", "mine"),
         description="The agent's own hour",
-        daily_at=(8, 0),
+        daily_at=DEFAULT_AT["mine"],
     ),
     SchedulerJob(
         name="hour-ours",
         args=("life", "--hour", "ours"),
         description="Half an hour for the day's work",
-        daily_at=(19, 0),
+        daily_at=DEFAULT_AT["ours"],
     ),
     SchedulerJob(
         name="hour-dream",
         args=("life", "--hour", "dream"),
         description="A short time each night to dream over its memory",
-        daily_at=(3, 30),
+        daily_at=DEFAULT_AT["dream"],
     ),
 )
 
@@ -178,28 +186,35 @@ def hour_jobs(
     mine_at: tuple[int, int] | None = None,
     ours_at: tuple[int, int] | None = None,
     dream_at: tuple[int, int] | None = None,
+    runner: str = "claude-code",
+    model: str | None = None,
 ) -> list[SchedulerJob]:
     """The quiet hours, at the given times or their own (08:00, 19:00, and
-    03:30 for the dream, after the deep upkeep)."""
+    03:30 for the dream, after the deep upkeep). With the Codex runner the
+    dream's job runs it through Codex (``--runner codex``, and ``--model``
+    when a Codex model is chosen); Codex runs no other hour, so the other two
+    are here only to be found and taken off."""
     mine, ours, dream = HOUR_JOBS
+    dream = replace(dream, daily_at=dream_at or dream.daily_at)
+    if runner == "codex":
+        dream = replace(dream, args=(*dream.args, "--runner", "codex",
+                                     *(("--model", model) if model else ())))
     return [
         replace(mine, daily_at=mine_at or mine.daily_at),
         replace(ours, daily_at=ours_at or ours.daily_at),
-        replace(dream, daily_at=dream_at or dream.daily_at),
+        dream,
     ]
 
 
-def find_claude() -> str | None:
-    """The ``claude`` command a quiet hour runs, as an absolute path, or None.
-
-    ``MNEMOS_CLAUDE_BIN`` when it is set (the runner reads it first too),
-    else the ``claude`` on this PATH. Found now, at install time: a background
-    job starts with almost no PATH and would not find it. The path is not
-    followed through its links: Claude Code updates itself by moving the link,
-    and a job pinned to the version behind it breaks once that version goes.
-    """
-    named = os.environ.get("MNEMOS_CLAUDE_BIN", "").strip()
-    found = named or shutil.which("claude")
+def _find_cli(command: str, setting: str) -> str | None:
+    """A command a quiet hour runs, as an absolute path, or None: the one
+    ``setting`` names when it is set (the runner reads it first too), else
+    the one on this PATH. Found now, at install time: a background job starts
+    with almost no PATH and would not find it. The path is not followed
+    through its links: Claude Code updates itself by moving the link, and a
+    job pinned to the version behind it breaks once that version goes."""
+    named = os.environ.get(setting, "").strip()
+    found = named or shutil.which(command)
     if not found:
         return None
     path = os.path.abspath(os.path.expanduser(found))
@@ -208,29 +223,49 @@ def find_claude() -> str | None:
     return path
 
 
-# What a job's PATH holds besides the claude command's own folder: launchd
-# starts a job with /usr/bin:/bin:/usr/sbin:/sbin, where a claude installed
-# by Claude Code's installer, Homebrew or npm is not.
+def find_claude() -> str | None:
+    """The ``claude`` command a quiet hour runs (``MNEMOS_CLAUDE_BIN``, else
+    the one on PATH), as an absolute path, or None (``_find_cli``)."""
+    return _find_cli("claude", "MNEMOS_CLAUDE_BIN")
+
+
+def find_codex() -> str | None:
+    """The ``codex`` command a Codex dream runs (``MNEMOS_CODEX_BIN``, else
+    the one on PATH), as an absolute path, or None (``_find_cli``)."""
+    return _find_cli("codex", "MNEMOS_CODEX_BIN")
+
+
+# What a job's PATH holds besides the hour's command's own folder: launchd
+# starts a job with /usr/bin:/bin:/usr/sbin:/sbin, where a claude or codex
+# installed by its own installer, Homebrew or npm is not.
 _SYSTEM_PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
 
 
 def hour_environment(
     *, claude_bin: str, mnemos_command: str, config_dir: str | None = None,
+    path: str | None = None, runner: str = "claude-code",
 ) -> dict[str, str]:
     """What a quiet hour needs from its environment when no shell made it:
-    a PATH holding the folder the claude command is in (an npm claude needs
+    a PATH holding the folder the hour's command is in (an npm claude needs
     the node beside it), and both commands' absolute paths, which the runner
-    reads before any PATH lookup (``MNEMOS_CLAUDE_BIN``,
-    ``MNEMOS_LIFE_MNEMOS_BIN``). ``config_dir`` is the Claude login the hours
-    use (``CLAUDE_CONFIG_DIR``), when the person set one."""
-    folders = dict.fromkeys([str(Path(claude_bin).parent), *_SYSTEM_PATH])
+    reads before any PATH lookup (``MNEMOS_CLAUDE_BIN``, or with the Codex
+    runner ``MNEMOS_CODEX_BIN``, and ``MNEMOS_LIFE_MNEMOS_BIN``).
+    ``config_dir`` is the login the hours use, when the person set one: the
+    Claude login (``CLAUDE_CONFIG_DIR``), or Codex's (``CODEX_HOME``).
+    ``path`` is a PATH the agent's other background jobs run with
+    (``background_mnemos``): its folders come after the command's, before
+    the system's. ``claude_bin`` is the codex command with the Codex runner."""
+    codex = runner == "codex"
+    carried = [folder for folder in (path or "").split(os.pathsep) if folder]
+    folders = dict.fromkeys([str(Path(claude_bin).parent), *carried, *_SYSTEM_PATH])
     environment = {
         "PATH": os.pathsep.join(folders),
-        "MNEMOS_CLAUDE_BIN": claude_bin,
+        "MNEMOS_CODEX_BIN" if codex else "MNEMOS_CLAUDE_BIN": claude_bin,
         "MNEMOS_LIFE_MNEMOS_BIN": mnemos_command,
     }
     if config_dir:
-        environment["CLAUDE_CONFIG_DIR"] = os.path.abspath(os.path.expanduser(config_dir))
+        environment["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = (
+            os.path.abspath(os.path.expanduser(config_dir)))
     return environment
 
 
@@ -670,8 +705,13 @@ def plan(
     backend: str | None = None,
     hours: list[SchedulerJob] | None = None,
     hour_env: Mapping[str, str] | None = None,
+    hours_mnemos: str | None = None,
 ) -> dict:
     """Describe exactly what an install would do, without doing any of it.
+
+    The hours run ``hours_mnemos`` when it is given (the program this
+    agent's upkeep runs, ``background_mnemos``), else ``mnemos_command``,
+    as the upkeep does.
 
     ``entries`` are the upkeep jobs. ``hours`` are the quiet hours' entries,
     at ``hours``' times (their own by default), whether or not this install
@@ -697,8 +737,9 @@ def plan(
     home_env = home_environment()
 
     entries = [_entry(job, environment=home_env or None, **common) for job in selected]
+    hour_common = {**common, "mnemos_command": hours_mnemos or mnemos_command}
     hour_entries = [
-        _entry(job, environment={**(hour_env or {}), **home_env} or None, **common)
+        _entry(job, environment={**(hour_env or {}), **home_env} or None, **hour_common)
         for job in (hours if hours is not None else hour_jobs())
     ]
 
@@ -776,3 +817,94 @@ def installed_daily_at(blueprint: dict, entry: dict, crontab: str = "") -> tuple
     except (OSError, ValueError, KeyError, TypeError, StopIteration, plistlib.InvalidFileException):
         return None
     return None
+
+
+def _environment_line(value: str) -> tuple[str, str] | None:
+    """``KEY=VALUE`` from one systemd ``Environment=`` value, as
+    ``_systemd_value`` wrote it."""
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return None
+    if len(words) != 1 or "=" not in words[0]:
+        return None
+    key, _, found = words[0].replace("%%", "%").partition("=")
+    return key, found
+
+
+_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def installed_command(blueprint: dict, entry: dict, crontab: str = "") -> tuple[list[str], dict[str, str]] | None:
+    """The argv an installed job runs and the environment it sets, read from
+    what the install wrote (the plist, the service unit, or the crontab
+    line), or None when it can't be read."""
+    backend = blueprint["backend"]
+    try:
+        if backend == "launchd":
+            job = plistlib.loads(entry["path"].read_bytes())
+            argv = [str(word) for word in job.get("ProgramArguments") or []]
+            environment = job.get("EnvironmentVariables") or {}
+            return (argv, {str(k): str(v) for k, v in environment.items()}) if argv else None
+        if backend == "systemd":
+            service = next(path for path in entry["units"] if str(path).endswith(".service"))
+            argv: list[str] = []
+            environment: dict[str, str] = {}
+            for line in Path(service).read_text().splitlines():
+                if line.startswith("ExecStart="):
+                    argv = shlex.split(line.partition("=")[2])
+                elif line.startswith("Environment="):
+                    pair = _environment_line(line.partition("=")[2])
+                    if pair:
+                        environment[pair[0]] = pair[1]
+            return (argv, environment) if argv else None
+        for line in crontab.splitlines():
+            if not cron_marks(line, blueprint["agent_id"], entry["job"].name):
+                continue
+            command = line.rsplit(CRON_MARKER, 1)[0].split(None, 5)[5]
+            words = shlex.split(command, comments=False)
+            if ">>" in words:
+                words = words[:words.index(">>")]
+            if len(words) >= 3 and words[0] == "cd" and words[2] == "&&":
+                words = words[3:]
+            environment = {}
+            while words and _ASSIGNMENT.match(words[0]):
+                key, _, found = words.pop(0).partition("=")
+                environment[key] = found
+            return (words, environment) if words else None
+    except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration,
+            plistlib.InvalidFileException):
+        return None
+    return None
+
+
+def background_mnemos(agent_id: str, *, backend: str | None = None) -> dict | None:
+    """Which mnemos runs this agent's background jobs: the program its upkeep
+    job (``maintain``) runs, when that job is scheduled and the program is
+    there and can run, with the environment that job sets
+    (``{"command", "environment"}``). None otherwise, and then a job runs
+    the mnemos that scheduled it.
+
+    A person may have more than one Mnemos installed (a copy kept for the
+    scheduler, and another their sessions run; pipx and uv; an old path and a
+    new one). Without this, changing an hour from a session would rewrite
+    its job to run the session's copy, not the one the rest of its jobs run.
+    """
+    from .state import scheduled
+
+    backend = backend or detect_backend()
+    if backend == "unsupported":
+        return None
+    crontab = read_crontab() if backend == "crontab" else ""
+    blueprint = plan(agent_id=agent_id, mnemos_command="mnemos", has_model=False, backend=backend)
+    entry = next((e for e in blueprint["entries"] if e["job"].name == "maintain"), None)
+    if entry is None or not scheduled(agent_id, entry["job"], backend, crontab):
+        return None
+    found = installed_command(blueprint, entry, crontab)
+    if not found:
+        return None
+    argv, environment = found
+    program = argv[0]
+    if not (os.path.isabs(program) and os.path.isfile(program) and os.access(program, os.X_OK)):
+        return None
+    return {"command": program, "environment": environment}

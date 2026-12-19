@@ -72,33 +72,46 @@ def message(kind: str, mnemos: str, flags: list[str], key: str = "") -> str:
     return words
 
 
-def _hermes_prompts() -> dict[str, str]:
-    """What Hermes' jobs say, by name, from its own file; nothing if it can't be read."""
+def hermes_jobs() -> list[dict] | None:
+    """The scheduled jobs of the active Hermes profile, as its own file holds
+    them (``cron/jobs.json``: ``{"jobs": [...]}``, or a bare list, as Hermes
+    reads it), or None when there is no such file or it can't be read."""
     from ..integrations.hermes.scope import default_hermes_home
 
     try:
         data = json.loads((default_hermes_home() / "cron" / "jobs.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return None
     jobs = data.get("jobs") if isinstance(data, dict) else data
     if not isinstance(jobs, list):
-        return {}
+        return None
+    return [job for job in jobs if isinstance(job, dict)]
+
+
+def _hermes_prompts() -> dict[str, str]:
+    """What Hermes' jobs say, by name, from its own file; nothing if it can't be read."""
     return {
         str(job.get("name")): str(job.get("prompt") or "")
-        for job in jobs if isinstance(job, dict)
+        for job in hermes_jobs() or []
     }
 
 
 def out_of_date(key: str, mnemos: str, flags: list[str]) -> list[str]:
     """Which of Mnemos's hour jobs say something other than this Mnemos would: from
     an older one, or another place it was installed. Hermes' only: it's the one whose
-    jobs can be read, and whose words have changed."""
+    jobs can be read, and whose words have changed. A job the agent made itself, whose
+    prompt asks it to call mnemos_hour (``JOB_PROMPT``), is never one of them: it isn't
+    from an older Mnemos, and rewriting it would undo what the person chose for it."""
     if key != "hermes":
         return []
+    from ..integrations.hermes.hours import JOB_PROMPT
+
     prompts = _hermes_prompts()
     return [
         job_name(kind) for kind in KINDS
-        if job_name(kind) in prompts and prompts[job_name(kind)] != message(kind, mnemos, flags, key)
+        if job_name(kind) in prompts
+        and prompts[job_name(kind)].strip() != JOB_PROMPT.format(kind=kind)
+        and prompts[job_name(kind)] != message(kind, mnemos, flags, key)
     ]
 
 

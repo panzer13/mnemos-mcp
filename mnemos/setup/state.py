@@ -3,10 +3,13 @@
 The first session needs it to tell the person the truth about their memory
 (``MnemosRuntime._onboarding_block``), and doctor shows it: whether Claude
 Code wakes this memory at the start of every session, whether the quiet
-hours are on, and what the person chose when asked about them. Setup writes
-the hooks and the schedule; the one thing kept here is that choice
-(``record_hours_choice``), so a first session doesn't ask what setup already
-did.
+hours are on, and what the person chose about them. Setup writes the hooks
+and the upkeep's schedule; the one thing kept here is the person's choices
+about their quiet hours (``choice.json``): whether they want them, when each
+starts, how long it may last, whether it may go online, and who runs them
+(``hour_runner``: Claude Code, or Codex for the dream). ``hour_settings``
+is the one answer to what an hour gets, and ``hours_now`` adds whether each is
+scheduled on this machine right now.
 
 Nothing here imports the quiet hours' runner (``life``), which can't be
 imported where fcntl is missing: knowing about them must not need it.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import shlex
@@ -23,8 +27,38 @@ import shutil
 import sys
 from typing import Any
 
-# The person's choice about the quiet hours, in their own folder.
+# The person's choices about the quiet hours, in their own folder.
 CHOICE_FILE = "choice.json"
+
+# The quiet hours: "mine" is the agent's own hour, "ours" half an hour for the
+# day's work, "dream" a short time each night after the deep upkeep at 03:00.
+# When each starts and how long it may last when the person hasn't said;
+# the scheduler's jobs (``scheduler.HOUR_JOBS``) and the runner (``life``)
+# both take theirs from here.
+HOUR_KINDS = ("mine", "ours", "dream")
+DEFAULT_AT = {"mine": (8, 0), "ours": (19, 0), "dream": (3, 30)}
+DEFAULT_MINUTES = {"mine": 60, "ours": 30, "dream": 20}
+# The hours that may go online, when the person turns it on for them. A dream
+# never does.
+ONLINE_KINDS = ("mine", "ours")
+# What each hour gives the agent and the person together, said in the walk
+# through the hours beside what it is and what it costs, in every agent.
+HOUR_WHY = {
+    "mine": (
+        "What it gives you both: you come back with thoughts of your own to bring them, "
+        "not only answers to what they ask."
+    ),
+    "ours": (
+        "What it gives you both: you start the next day already knowing where you left off, "
+        "so they don't have to catch you up."
+    ),
+    "dream": (
+        "What it gives you both: like sleep, it keeps what matters in your memory connected, "
+        "so you remember them better over time."
+    ),
+}
+# How long the person may give an hour, in whole minutes.
+MINUTES_RANGE = (5, 120)
 
 
 def claude_code_settings_path() -> Path:
@@ -34,6 +68,134 @@ def claude_code_settings_path() -> Path:
     if config_dir:
         return Path(config_dir).expanduser() / "settings.json"
     return Path.home() / ".claude" / "settings.json"
+
+
+# Where Claude Code finds the model it runs, when that isn't Anthropic's own
+# service: an Anthropic-compatible endpoint (Ollama, OpenRouter, LiteLLM, a
+# model maker's own), its key, and the models it serves under Claude Code's
+# names. The hour loads none of the person's Claude Code settings, and a
+# scheduled job starts with almost no environment, so these are carried to the
+# hour's claude process by name (``endpoint_env``), and nothing else is.
+ENDPOINT_ENV = (
+    "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_CUSTOM_HEADERS", "API_TIMEOUT_MS",
+)
+# Of those, the ones that can carry a credential (a gateway may send its key
+# in a custom header): unset before every command the hour's shell runs
+# (``sandbox.credentials`` in its settings.json), and never written into the
+# hour's files or its record.
+ENDPOINT_KEYS = ("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_CUSTOM_HEADERS")
+
+
+def claude_code_user_settings(config_dir=None, environ=None) -> Path:
+    """The person's Claude Code user settings the hour would otherwise have
+    loaded: ``settings.json`` in the Claude login the hours use (``config_dir``,
+    else CLAUDE_CONFIG_DIR), else ``~/.claude/settings.json`` under the HOME
+    the hour runs with."""
+    environ = os.environ if environ is None else environ
+    named = str(config_dir or "") or (environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if named:
+        return Path(named).expanduser() / "settings.json"
+    return Path.home() / ".claude" / "settings.json"
+
+
+def endpoint_env(config_dir=None, environ=None) -> dict[str, str]:
+    """The endpoint settings the hour's claude process is given
+    (``ENDPOINT_ENV``): each from the hour's own environment when it sets it,
+    else from the ``env`` block of the person's Claude Code user settings
+    (``claude_code_user_settings``). Nothing else from that file: no hook, no
+    permission, no other variable. Empty when neither sets any, as for anyone
+    whose Claude Code runs on their Claude plan. Never raises."""
+    environ = os.environ if environ is None else environ
+    try:
+        settings = json.loads(claude_code_user_settings(config_dir, environ).read_text())
+        block = settings.get("env") if isinstance(settings, dict) else None
+    except (OSError, ValueError):
+        block = None
+    block = block if isinstance(block, dict) else {}
+    found: dict[str, str] = {}
+    for name in ENDPOINT_ENV:
+        own = environ.get(name) or ""
+        if own.strip() and not (name == "ANTHROPIC_BASE_URL" and anthropic_own(own)):
+            found[name] = own
+            continue
+        value = block.get(name)
+        if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip():
+            if name == "ANTHROPIC_BASE_URL" and anthropic_own(str(value)):
+                continue
+            found[name] = str(value)
+    return found
+
+
+def anthropic_own(url: str) -> bool:
+    """Whether an ANTHROPIC_BASE_URL names Anthropic's own API, where Claude
+    Code goes when nothing points it elsewhere. The Claude desktop app sets
+    one in its sessions: it is no endpoint of the person's own, so the hours
+    still run on their Claude plan, and it never hides a gateway their Claude
+    Code settings name (``endpoint_env``)."""
+    host = endpoint_host(url).lower()
+    return host == "anthropic.com" or host.endswith(".anthropic.com")
+
+
+def custom_endpoint(url: str) -> str:
+    """The host of an endpoint of the person's own, or ``""`` for none and
+    for Anthropic's own API (``anthropic_own``)."""
+    return "" if anthropic_own(url) else endpoint_host(url)
+
+
+def endpoint_host(url: str) -> str:
+    """The host an endpoint names, and nothing else of it (never a key or a
+    path): ``https://ollama.com/v1`` is ``ollama.com``; ``""`` for none."""
+    from urllib.parse import urlsplit
+
+    url = (url or "").strip()
+    if not url:
+        return ""
+    try:
+        parts = urlsplit(url if "://" in url else "//" + url)
+        return parts.hostname or ""
+    except ValueError:
+        return ""
+
+
+def hours_via(config_dir=None, environ=None) -> str:
+    """The host of the endpoint the quiet hours reach their model through, as
+    the runner finds it (``endpoint_env``), or ``""`` when they reach Claude on
+    the person's Claude plan. What the hours are said to cost, and who sees
+    what the agent thinks over in them, is decided by this."""
+    try:
+        return custom_endpoint(endpoint_env(config_dir, environ).get("ANTHROPIC_BASE_URL", ""))
+    except Exception:
+        return ""
+
+
+# Claude Code's own names for Claude's models (``is_claude``).
+_CLAUDE_ALIASES = ("opus", "sonnet", "haiku", "fable", "opusplan", "best", "default")
+
+
+def is_claude(model: str) -> bool:
+    """Whether a model id names one of Claude's models, by its id or by Claude
+    Code's own names for them (``opus``, ``sonnet``, ...)."""
+    model = (model or "").strip().lower()
+    from ..authorship import model_line
+
+    return "claude" in model or model_line(model) in _CLAUDE_ALIASES
+
+
+def hours_cost(via: str, *, whose: str = "your", thinks: str = "the agent thinks") -> str:
+    """What the quiet hours cost and who sees what is thought over in them,
+    in words that are true either way (``via``, from ``hours_via``): on the
+    person's Claude plan, to Anthropic; or through the endpoint their Claude
+    Code uses, named by its host alone, on that account, to whoever serves
+    that model. ``whose`` is the person's ("your", "their"); ``thinks`` is
+    who thinks over it ("the agent thinks", "you think")."""
+    if via:
+        return (f"they run Claude Code on its own, through the endpoint {whose} Claude Code uses "
+                f"({via}), on that account, so they use some of its usage, and what {thinks} "
+                "over in them goes to whoever serves that model")
+    return (f"they run Claude Code on its own, on {whose} Claude plan, so they use some of its "
+            f"usage, and what {thinks} over in them goes to Anthropic")
 
 
 def is_mnemos_hook(candidate: Any, subcommand: str) -> bool:
@@ -153,29 +315,383 @@ def hours_dir(agent_id) -> Path:
     return Path.home() / ".mnemos" / "hours" / agent_id
 
 
-def hours_choice(agent_id: str) -> str | None:
-    """What the person chose when asked about the quiet hours, "yes" or "no",
-    or None when no one has asked them."""
+def _kept(agent_id: str) -> dict:
+    """Everything kept in ``choice.json``, or nothing when there is none or it
+    can't be read."""
     try:
         kept = json.loads((hours_dir(agent_id) / CHOICE_FILE).read_text())
     except (OSError, ValueError):
-        return None
-    choice = kept.get("choice") if isinstance(kept, dict) else None
-    return choice if choice in ("yes", "no") else None
+        return {}
+    return kept if isinstance(kept, dict) else {}
 
 
-def record_hours_choice(agent_id: str, choice: str) -> None:
-    """Keep what the person chose about the quiet hours. A setup that did
-    what they asked never fails over this."""
+def _keep(agent_id: str, change) -> bool:
+    """Apply ``change`` (a function of the kept dict) to ``choice.json`` and
+    write it back, keeping everything else in it. Whether it was kept: a change
+    to the schedule that did what was asked never fails over this."""
     from ..file_security import atomic_write_text
 
-    kept = {"choice": choice, "at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    kept = _kept(agent_id)
+    change(kept)
     try:
         folder = hours_dir(agent_id)
         folder.mkdir(parents=True, exist_ok=True)
         atomic_write_text(folder / CHOICE_FILE, json.dumps(kept) + "\n")
     except OSError:
-        pass
+        return False
+    return True
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def clock_text(at: tuple[int, int]) -> str:
+    """(8, 0) as "08:00"."""
+    return f"{at[0]:02d}:{at[1]:02d}"
+
+
+def parse_clock(text) -> tuple[int, int] | None:
+    """"08:00" as (8, 0); None when it isn't a time of day on the 24-hour clock."""
+    if not isinstance(text, str):
+        return None
+    hour, colon, minute = text.strip().partition(":")
+    if not (colon and len(minute) == 2 and hour.isdigit() and minute.isdigit()):
+        return None
+    if 0 <= int(hour) <= 23 and 0 <= int(minute) <= 59:
+        return int(hour), int(minute)
+    return None
+
+
+def _minutes_ok(value) -> bool:
+    return (
+        isinstance(value, int) and not isinstance(value, bool)
+        and MINUTES_RANGE[0] <= value <= MINUTES_RANGE[1]
+    )
+
+
+def hours_choice(agent_id: str) -> str | None:
+    """What the person chose about the quiet hours, "yes" (at least one hour
+    on, after they answered) or "no", or None when no one has asked them."""
+    choice = _kept(agent_id).get("choice")
+    return choice if choice in ("yes", "no") else None
+
+
+def answered_at(agent_id: str) -> str | None:
+    """When the person last answered about their hours (``record_answered``),
+    or None if they never have since this was kept."""
+    when = _kept(agent_id).get("answered_at")
+    return when if isinstance(when, str) and when else None
+
+
+def record_hours_choice(agent_id: str, choice: str) -> None:
+    """Keep what the person chose about the quiet hours, keeping everything
+    else already kept. A setup that did what they asked never fails over
+    this."""
+    def change(kept: dict) -> None:
+        kept["choice"] = choice
+        kept["at"] = _now()
+
+    _keep(agent_id, change)
+
+
+def record_answered(agent_id: str) -> bool:
+    """Keep that the person answered about their hours just now."""
+    return _keep(agent_id, lambda kept: kept.__setitem__("answered_at", _now()))
+
+
+# Who runs this agent's hours: Claude Code runs all three; Codex runs only the
+# dream (``life.run_hour``, ``codex_dream``). Kept in ``choice.json`` as
+# "runner", with the Codex model as "codex_model"; nothing kept is Claude Code.
+RUNNERS = ("claude-code", "codex")
+
+
+def hour_runner(agent_id: str) -> dict[str, str]:
+    """Who runs this agent's hours and, for Codex, the model the person chose
+    for it: ``{"runner": "claude-code"|"codex", "model": codex model or ""}``.
+    Claude Code's model is ``life.model`` (``configured_hour_model``), never
+    this one. Turning the hours off keeps both."""
+    kept = _kept(agent_id)
+    runner = kept.get("runner")
+    model = kept.get("codex_model")
+    return {"runner": runner if runner in RUNNERS else "claude-code",
+            "model": model.strip() if isinstance(model, str) else ""}
+
+
+def record_hour_runner(agent_id: str, runner: str, model: str | None = None) -> bool:
+    """Keep who runs this agent's hours, and with ``model`` the Codex model
+    (``""`` takes it out, None leaves it as it is). Raises ValueError for a
+    runner Mnemos has no run for."""
+    if runner not in RUNNERS:
+        raise ValueError(f"The hours run through {' or '.join(RUNNERS)}, not {runner!r}.")
+
+    def change(kept: dict) -> None:
+        kept["runner"] = runner
+        if model is not None:
+            if model:
+                kept["codex_model"] = model
+            else:
+                kept.pop("codex_model", None)
+
+    return _keep(agent_id, change)
+
+
+def record_hour(
+    agent_id: str, kind: str, *, at=None, minutes: int | None = None, online: bool | None = None,
+) -> bool:
+    """Keep one hour's settings: when it starts (``at``, "HH:MM" or (hour,
+    minute)), how long it may last (``minutes``) and whether it may go online
+    (``online``; a dream never may). What isn't given stays as it was. Raises
+    ValueError for a setting no hour can have."""
+    if kind not in HOUR_KINDS:
+        raise ValueError(f"There's no hour called {kind!r}.")
+    if at is not None:
+        parsed = at if isinstance(at, tuple) else parse_clock(at)
+        if parsed is None or parse_clock(clock_text(parsed)) != parsed:
+            raise ValueError(f"{at!r} isn't a time like 08:00.")
+        at = clock_text(parsed)
+    if minutes is not None and not _minutes_ok(minutes):
+        raise ValueError(f"An hour lasts {MINUTES_RANGE[0]} to {MINUTES_RANGE[1]} minutes.")
+    if online and kind not in ONLINE_KINDS:
+        raise ValueError("A dream never goes online.")
+
+    def change(kept: dict) -> None:
+        hours = kept.get("hours") if isinstance(kept.get("hours"), dict) else {}
+        hour = hours.get(kind) if isinstance(hours.get(kind), dict) else {}
+        if at is not None:
+            hour["at"] = at
+        if minutes is not None:
+            hour["minutes"] = minutes
+        if online is not None and kind in ONLINE_KINDS:
+            hour["online"] = bool(online)
+        hours[kind] = hour
+        kept["hours"] = hours
+
+    return _keep(agent_id, change)
+
+
+def _recorded(kept: dict, kind: str) -> dict:
+    hours = kept.get("hours")
+    hour = hours.get(kind) if isinstance(hours, dict) else None
+    return hour if isinstance(hour, dict) else {}
+
+
+def _online(kept: dict, kind: str, mine_scheduled) -> bool:
+    """Whether ``kind`` may go online: what the person chose for it, and for
+    an own hour nobody has chosen for, whether it is scheduled right now
+    (``mine_scheduled``, asked only then)."""
+    if kind not in ONLINE_KINDS:
+        return False
+    recorded = _recorded(kept, kind).get("online")
+    if isinstance(recorded, bool):
+        return recorded
+    # The legacy rule: an own hour set up before this setting existed had the
+    # web, and keeps it while it stays scheduled. Every way of turning an hour
+    # on records this setting, so the rule covers only those hours.
+    return kind == "mine" and bool(mine_scheduled())
+
+
+def hour_online(agent_id: str, kind: str) -> bool:
+    """Whether this agent's ``kind`` hour may go online. An hour the person
+    hasn't chosen for is offline, except an own hour that is scheduled right
+    now: it was set up before this setting existed and keeps the web it had.
+    A dream never goes online."""
+    def mine_scheduled() -> bool:
+        return _hour_scheduled(agent_id, "mine")
+
+    return _online(_kept(agent_id), kind, mine_scheduled)
+
+
+def hour_settings(agent_id: str) -> dict[str, dict]:
+    """What each hour gets, as the person chose it over the defaults:
+    ``{kind: {"at": "HH:MM", "minutes": n, "online": bool}}``. ``at`` is the
+    time remembered for it (``hours_now`` says when a scheduled one runs)."""
+    kept = _kept(agent_id)
+    asked: list[bool] = []
+
+    def mine_scheduled() -> bool:
+        if not asked:
+            asked.append(_hour_scheduled(agent_id, "mine"))
+        return asked[0]
+
+    return {kind: _settings(kept, kind, mine_scheduled) for kind in HOUR_KINDS}
+
+
+def _chosen_minutes(kept: dict, kind: str) -> int | None:
+    minutes = _recorded(kept, kind).get("minutes")
+    return minutes if _minutes_ok(minutes) else None
+
+
+def chosen_minutes(agent_id: str, kind: str) -> int | None:
+    """The minutes the person chose for this hour, or None when they chose
+    none or what is kept isn't a length an hour can have. ``hour_settings``
+    fills in the rest; this says only what was chosen."""
+    return _chosen_minutes(_kept(agent_id), kind)
+
+
+def above_zero(value, *, whole: bool):
+    """``value`` as a number above zero, a whole one when ``whole``, or None:
+    the rule for every length and ceiling an hour is given."""
+    if isinstance(value, bool):
+        return None
+    try:
+        if not whole:
+            number = float(value)
+            if not math.isfinite(number):
+                return None
+        elif isinstance(value, float):
+            number = int(value) if value.is_integer() else 0
+        else:
+            number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 else None
+
+
+def configured_minutes(kind: str) -> int | float | None:
+    """How long Mnemos's config says this hour may last, for every agent on
+    the machine (``life.minutes.<kind>`` in ``~/.mnemos/config.json``, read as
+    the hour's runner reads it), or None when it says nothing or can't be
+    read. Raises ValueError, in words, when it names something that isn't a
+    number of minutes above zero: the runner then runs no hour."""
+    try:
+        from ..config.loader import load_config
+
+        section = load_config().get("life")
+    except Exception:
+        return None
+    minutes = section.get("minutes") if isinstance(section, dict) else None
+    value = minutes.get(kind) if isinstance(minutes, dict) else None
+    if value is None:
+        return None
+    number = above_zero(value, whole=False)
+    if number is None:
+        raise ValueError(
+            f"life.minutes.{kind} in Mnemos's config needs a number of minutes above zero, not {value!r}."
+        )
+    return int(number) if number.is_integer() else number
+
+
+def _config_file() -> Path:
+    return Path.home() / ".mnemos" / "config.json"
+
+
+def configured_hour_model() -> str:
+    """The model the person chose for the quiet hours, for every agent on the
+    machine (``life.model`` in ``~/.mnemos/config.json``, beside
+    ``life.minutes``), or ``""`` when none is chosen or the config can't be
+    read. The runner reads it after MNEMOS_HOUR_MODEL (``life.hour_mind``)."""
+    try:
+        from ..config.loader import load_config
+
+        section = load_config().get("life")
+    except Exception:
+        return ""
+    model = section.get("model") if isinstance(section, dict) else None
+    return model.strip() if isinstance(model, str) else ""
+
+
+def set_configured_hour_model(model: str) -> None:
+    """Keep ``model`` as ``life.model`` in Mnemos's config, or take it out
+    when ``model`` is ``""``, leaving everything else in the file as it is.
+    Raises ValueError, in words, when the file is there and can't be read:
+    nothing is written over it then."""
+    from ..file_security import atomic_write_text
+
+    path = _config_file()
+    config: Any = {}
+    if path.exists():
+        try:
+            config = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{path} can't be read ({exc}), so nothing was changed") from exc
+        if not isinstance(config, dict):
+            raise ValueError(f"{path} isn't a JSON object, so nothing was changed")
+    life = config.get("life")
+    if not isinstance(life, dict):
+        life = {}
+    if model:
+        life["model"] = model
+    else:
+        life.pop("model", None)
+    if life:
+        config["life"] = life
+    else:
+        config.pop("life", None)
+    atomic_write_text(path, json.dumps(config, indent=2) + "\n")
+
+
+def _minutes(kept: dict, kind: str):
+    """How long the hour lasts: what the person chose, else what Mnemos's
+    config says, else the default."""
+    chosen = _chosen_minutes(kept, kind)
+    if chosen is not None:
+        return chosen
+    try:
+        configured = configured_minutes(kind)
+    except ValueError:
+        configured = None
+    return DEFAULT_MINUTES[kind] if configured is None else configured
+
+
+def _settings(kept: dict, kind: str, mine_scheduled) -> dict:
+    recorded = _recorded(kept, kind)
+    at = parse_clock(recorded.get("at")) or DEFAULT_AT[kind]
+    return {
+        "at": clock_text(at),
+        "minutes": _minutes(kept, kind),
+        "online": _online(kept, kind, mine_scheduled),
+    }
+
+
+def _hour_job(kind: str):
+    from . import scheduler
+
+    return next(job for job in scheduler.HOUR_JOBS if job.name == f"hour-{kind}")
+
+
+def _hour_scheduled(agent_id: str, kind: str) -> bool:
+    from . import scheduler
+
+    backend = scheduler.detect_backend()
+    if backend == "unsupported":
+        return False
+    crontab = scheduler.read_crontab() if backend == "crontab" else ""
+    return scheduled(agent_id, _hour_job(kind), backend, crontab)
+
+
+def hours_now(agent_id: str) -> dict[str, dict]:
+    """Each hour as it is on this machine now: ``{kind: {"on": bool, "at":
+    "HH:MM", "minutes": n, "online": bool}}``. ``on`` is whether its job is
+    scheduled; ``at`` is when it runs when it is (read from the job), else
+    the time it would start at. An hour that's off says what it would be if
+    turned on: offline, since turning one on from off keeps it offline unless
+    the person asks (``hour_online`` and what's kept don't change)."""
+    from . import scheduler
+
+    kept = _kept(agent_id)
+    backend = scheduler.detect_backend()
+    on: dict[str, bool] = {kind: False for kind in HOUR_KINDS}
+    when: dict[str, tuple[int, int] | None] = {kind: None for kind in HOUR_KINDS}
+    if backend != "unsupported":
+        crontab = scheduler.read_crontab() if backend == "crontab" else ""
+        blueprint = scheduler.plan(
+            agent_id=agent_id, mnemos_command="mnemos", has_model=False, backend=backend,
+        )
+        for entry in blueprint["hours"]:
+            kind = entry["job"].name.removeprefix("hour-")
+            on[kind] = scheduled(agent_id, entry["job"], backend, crontab)
+            if on[kind]:
+                when[kind] = scheduler.installed_daily_at(blueprint, entry, crontab)
+    now = {}
+    for kind in HOUR_KINDS:
+        hour = _settings(kept, kind, lambda: on["mine"])
+        if when[kind]:
+            hour["at"] = clock_text(when[kind])
+        if not on[kind]:
+            hour["online"] = False
+        now[kind] = {"on": on[kind], **hour}
+    return now
 
 
 def scheduled(agent_id: str, job, backend: str, crontab: str = "") -> bool:

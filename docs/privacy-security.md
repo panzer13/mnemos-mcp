@@ -13,8 +13,12 @@ With no dedicated provider configured, Mnemos:
 - scopes memory by agent, person, and project
 - avoids OpenRouter, Anthropic, OpenAI, and OpenClaw requirements
 - does not read arbitrary files or browser history
+- with `--codex-origin`, which `mnemos hooks install codex` writes, its Codex
+  hooks read Codex's local state (`state_5.sqlite`, and its global state file
+  `.codex-global-state.json` up to 16 MiB, under `CODEX_HOME`) read-only, to
+  label which project a chat belongs to; nothing of it leaves the machine
 - does not transmit memory data over the network, except through your own
-  Claude Code in the quiet hours, when they're on, or through another agent's
+  Claude Code (or Codex, for the dream) in the quiet hours, when they're on, or through another agent's
   own model when you hand it an hour or ask its scheduler to ([Quiet Hours](#quiet-hours)),
   and to the cue's judge, when you switch it on ([The Cue's Judge](#the-cues-judge))
 - loads its local meaning model offline; the one step that uses the network is
@@ -22,9 +26,9 @@ With no dedicated provider configured, Mnemos:
 
 What the agent reads from its memory goes into its own context, and so to the
 model the agent runs on, like everything else in that context. Mnemos itself
-sends memory nowhere you haven't been told about: the quiet hours, which go on
-unless you say no once you've been told of them, and a provider, Gemini
-embeddings or the cue's judge, only when you turn them on; each below.
+sends memory nowhere you haven't been told about: the quiet hours, a provider,
+Gemini embeddings or the cue's judge, each only when you turn it on; each
+below.
 
 Simple mode tools still mutate local state:
 
@@ -111,23 +115,44 @@ a link or a belief, and none of its words are kept.
 ## Quiet Hours
 
 The quiet hours are the agent's time between sessions: up to an hour a day of
-its own, and half an hour for the day's work, skipped on a day with none.
-Mnemos's setup asks about them once at a terminal, with yes as the default.
-Without a terminal it schedules nothing and asks the agent that ran it to tell
-you; if no one has, the agent's first session in Claude Code tells you what
-they are and what they cost. They go on unless you say no, and never before
-you've been told. Your answer is kept in `~/.mnemos/hours/<agent>/choice.json`,
-so you're asked once. An app that runs Mnemos for you may keep them on.
+its own, half an hour for the day's work, skipped on a day with none, and a
+short dream each night. They're off until you choose them, one by one. Setup
+turns none on and asks nothing. In Claude Code and inside Hermes, the agent's
+first session (or its next one, if it already had Mnemos) tells you what each
+is and what it costs, and sets up only the ones you want; with any other agent,
+you see and choose them on the agent's page or with `mnemos hours`. Each has
+its own switch, start time and length (`mnemos hours`, or the Settings on the
+agent's page). Inside Hermes the agent makes and changes them, as Hermes's own
+scheduled jobs that run on the model Hermes is set to use, not on your Claude
+plan: there `mnemos hours` and the page show them but don't change them, and
+the `hermes cron create` lines are in `hermes-plugin/README.md`. Your choices
+are kept in `~/.mnemos/hours/<agent>/choice.json`. An app that runs Mnemos for
+you may turn them on.
 
-**How.** Each hour runs your own Claude Code on its own (`claude -p`), on your
-Claude plan. It loads none of your own Claude Code settings or hooks: only the
-hour's own, with Mnemos as its one MCP server. Claude Code settings left in
+**Offline unless you choose.** Its own hour and our hour go online only when
+you turn that on for that hour (`mnemos hours on mine --online --write`); a
+dream never goes online. An own hour scheduled before this setting existed
+keeps the web it had while it stays scheduled; `mnemos hours` says which hours
+can go online, and `mnemos hours on mine --offline --write` takes it away.
+
+**How.** Each hour runs your own Claude Code on its own (`claude -p`): on your
+Claude plan, or, when your Claude Code is pointed at another model's endpoint,
+through that endpoint, on that account (SETUP.md, "Quiet hours with any
+model"). It loads none of your own Claude Code settings or hooks: only the
+hour's own, with Mnemos as its one MCP server. From your Claude Code user
+settings it takes only the endpoint's variables in their `env` block
+(`ANTHROPIC_BASE_URL`, its key, and the model names), when the hour's own
+environment doesn't set them. The key reaches the claude process and nothing
+else: it isn't written into the hour's files or its record, and Claude Code
+unsets it before every command the hour's shell runs
+(`sandbox.credentials`). Claude Code settings left in
 the agent's studio are moved aside, into the hour's record, before each hour
 starts, and the hour may not write any. It may not read the keys and
 credentials (`~/.ssh`, `~/.aws`, `.env` files and the like) in the home it
 runs with, nor in your account's own home when an app runs it under another.
 
-**What goes to Anthropic**, as from any Claude Code session:
+**What goes to Anthropic**, as from any Claude Code session, or, through an
+endpoint, to whoever serves that model:
 
 - the hour's prompt: the agent's own words for the hour, and short excerpts of
   what's waiting for it (recent handoffs, captures and open questions, and its
@@ -135,8 +160,8 @@ runs with, nor in your account's own home when an app runs it under another.
 - its wake, the memory it would wake to at the start of a session;
 - whatever it reads or recalls during the hour: its memory, through Mnemos's
   tools; its studio (`~/.mnemos/studio/<agent>`); and the folders
-  `life.read_dirs` in Mnemos's config names, none unless you name them. In its
-  own hour it can search and read the web too.
+  `life.read_dirs` in Mnemos's config names, none unless you name them. In an
+  hour you let go online, it can search and read the web too.
 
 What it keeps goes into its memory, on this machine, and the record of each
 hour into `~/.mnemos/hours/<agent>/`, under the home the hour runs with. An
@@ -147,12 +172,40 @@ its own, 30 minutes and 200,000 for the day's work, unless `life.minutes` and
 `mnemos life --hour mine --dry-run` prints an hour's prompt and command, and
 runs nothing.
 
-**To turn them off:** `mnemos daemon uninstall --hours --write`, or the app's
-own setting when an app runs Mnemos for you.
+**To turn them off:** `mnemos hours off all --write` (or one: `mnemos hours off
+mine --write`), or the app's own setting when an app runs Mnemos for you.
 
-**Other agents.** Mnemos runs no hour for any agent but Claude Code, because
-none of the others' flags could be shown to limit a run to Mnemos's tools. An
-hour can be handed to an agent instead (`mnemos life --hour mine --handoff`):
+**Codex, for the dream.** When you choose it for an agent (`mnemos hours runner
+codex --write`), Codex runs that agent's dream instead of Claude Code, and only
+the dream: `codex exec`, on your Codex account, so what goes to Anthropic above
+goes to OpenAI instead, for the dream: its prompt, its wake, and whatever it
+recalls. It reaches nothing but its memory. It runs with none of your Codex
+config, rules or hooks (`--ignore-user-config`, `--ignore-rules`), read-only
+and ephemeral, with every host tool feature the installed Codex knows off
+(shell, computer and browser use, images and image generation, apps, plugins,
+hooks, other agents, the web, the sleep tool), and with a model catalog made from Codex's own
+entry for the model, which keeps its instructions and takes out the shell and
+patch tools. Its one MCP server is Mnemos, required, scoped to this memory, with
+only the dream's memory tools enabled and shared memory off; earlier MCP
+servers given on the command line are replaced. It runs with none of what an
+app or session it was started from gave its own Codex (`CODEX_*`, except
+`CODEX_HOME` and `CODEX_API_KEY`). Before it runs, and before Codex is chosen
+or the dream scheduled, Codex is asked, reading only: it needs version 0.167 or
+newer, and a managed policy that doesn't require a tool, hook or model catalog
+the dream turns off; otherwise nothing runs and nothing changes. MCP servers
+registered at the system level can still be inherited. If the dream does
+anything but use its memory's tools, it is stopped, and what it wrote is
+discarded: anything Codex reports that a memory-only dream doesn't (its words,
+its reasoning, a notice, a call to its memory's tools) counts, including what a
+newer Codex adds. Codex reports tokens only when its turn ends, counting uncached input
+and output, so the token ceiling can't stop a Codex dream: one that goes past it
+says so in its record, and the time limit is its bound, stopping Codex and
+everything it started. Its record keeps the model asked for with
+`model_verified: false`: Codex's events don't say which model served it.
+
+**Other agents.** Mnemos runs no hour for any agent but Claude Code, and Codex's
+dream, because none of the others' flags could be shown to limit a run to
+Mnemos's tools. An hour can be handed to an agent instead (`mnemos life --hour mine --handoff`):
 Mnemos prints the same prompt, records the hour in `~/.mnemos/hours/<agent>/`,
 and runs nothing and writes nothing into the memory. The agent takes the hour in
 its own session, so the prompt (the agent's words for the hour, short excerpts of
@@ -161,18 +214,26 @@ where that session goes:
 
 | Agent | What an hour handed to it sends | Where | Runs by itself? |
 |---|---|---|---|
-| Codex | the prompt and what the agent recalls and writes, in its session | OpenAI | no |
+| Codex | the prompt and what the agent recalls and writes, in its session | OpenAI | no; Mnemos runs its dream, walled in, when you choose Codex for it |
 | Grok | the same | xAI | no |
 | Gemini CLI | the same | Google | no |
-| Hermes | the same, in a session its own cron starts | the provider Hermes is set to use | only if you ran `connect hermes --hours --write` |
+| Hermes | the same, in a session its own cron starts | the provider Hermes is set to use | only the hours you chose for the agent to make, or if you ran `connect hermes --hours --write` |
 | OpenClaw | the same, in a turn its own cron starts | the provider OpenClaw is set to use | only if you ran `connect openclaw --hours --write` |
 
-Such an hour is not walled in the way Claude Code's is: the agent has its usual
-tools, and the prompt asks it to keep to what the hour is for (a dream: no
-files, no shell, no web). Each cron job's reply goes nowhere: Hermes
+Inside Hermes the agent makes each hour you choose with Hermes's own
+scheduler, and lists the tools the job may use (`enabled_toolsets`): its
+memory's, the day's conversations for our hour, and the web only for an hour
+you chose to have online. Hermes itself holds the job to that list.
+
+A Hermes job made in a terminal (`connect hermes --hours --write`, or `hermes
+cron create`), OpenClaw's jobs, and an hour handed to an agent in its own
+session aren't limited that way, nor walled in the way Claude Code's hours
+are: the agent has its usual tools (for a scheduled job, every tool its
+scheduler gives one), and the prompt asks it to keep to what the hour is for (a
+dream: no files, no shell, no web). Each cron job's reply goes nowhere: Hermes
 `--deliver local` keeps it on this machine, and OpenClaw `--no-deliver` sends it
 to no chat or channel. Turn them off with `mnemos connect <agent> --no-hours
---write`; `mnemos uninstall --write` removes the jobs too.
+--write`; `mnemos uninstall <agent> --write` (or `--all`) removes the jobs too.
 
 ## Stored Words and Trust
 
@@ -247,5 +308,6 @@ Before a release:
 - verify a provider key alone sends nothing (`scripts/readiness_check.py`, C5)
 - verify a `GEMINI_API_KEY` alone leaves meaning search local (`mnemos doctor`'s
   Meaning line; `tests/test_meaning_stays_on_this_machine.py`)
-- verify `mnemos uninstall --write` removes only Mnemos's own hooks, servers and
+- verify `mnemos uninstall <agent> --write` touches only that agent, and
+  `mnemos uninstall --all --write` removes only Mnemos's own hooks, servers and
   jobs, and leaves the memories

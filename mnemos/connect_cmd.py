@@ -71,6 +71,12 @@ def _scope(h: hs.Harness, args: argparse.Namespace):
     )
 
 
+def _slugify_own(h: hs.Harness) -> str:
+    from .simple_scope import _slugify
+
+    return _slugify(_own_agent_id(h), h.key)
+
+
 def _own_agent_id(h: hs.Harness) -> str:
     """The agent's own name. Each Hermes profile is an agent of its own."""
     if h.key == "hermes":
@@ -130,8 +136,13 @@ def _list(args: argparse.Namespace) -> int:
             continue
         scope, how = _scope(h, args)
         status = cn.status(h, scope.agent_id, scope.db_path)
-        _say(f"{h.label}: on this machine. Memory: {scope.agent_id} ({_db(scope)}, "
-             f"{'its own already' if how == 'kept' else 'new'}).")
+        if how != "kept":
+            held = "new"
+        elif scope.agent_id == _slugify_own(h):
+            held = "its own already"
+        else:
+            held = f"already in use; not named for {h.label}"
+        _say(f"{h.label}: on this machine. Memory: {scope.agent_id} ({_db(scope)}, {held}).")
         for line in _status_lines(h, status):
             _say(f"  {line}")
         _say(f"  Set it up: mnemos connect {h.key} --write")
@@ -218,10 +229,16 @@ def _status_lines(h: hs.Harness, st: cn.Status) -> list[str]:
         "elsewhere": "it has a Mnemos server, for another memory",
         "borrowed": "no server of its own; it has borrowed Claude Code's (see below)",
     }[st.mcp]
+    elsewhere = cn.opened_elsewhere(h, st.agent_id, st.db_path)
     lines.append(f"tools: {mcp}")
-    lines.append("wakes with its memory: " + _hook_line(h, st.wake, h.wake, "wake"))
+    lines.append("wakes with its memory: " + _hook_line(h, st.wake, h.wake, "wake", elsewhere))
     lines.append("after compaction: " + _compaction_line(h, st))
-    lines.append("memories for each message: " + _hook_line(h, st.cue, h.cue, "cue"))
+    lines.append("memories for each message: " + _hook_line(h, st.cue, h.cue, "cue", elsewhere))
+    if st.keep != "cannot":
+        lines.append(
+            "a reminder to keep what's worth keeping, once a session that kept nothing: "
+            + ("set" if st.keep == "set" else "not set (a Stop hook)")
+        )
     lines.append("upkeep between sessions: " + ("scheduled" if st.upkeep else "not scheduled"))
     lines.append("quiet hours: " + _hours_status(h, st))
     if st.borrowed is not None:
@@ -229,12 +246,60 @@ def _status_lines(h: hs.Harness, st: cn.Status) -> list[str]:
             f"it is reading Claude Code's `{st.borrowed.name}` server from {st.borrowed.source}: "
             f"that opens {st.borrowed.scope()[0] or 'that'} agent's memory inside {h.label}"
         )
+    lines.extend(_other_memories_lines(h, st, elsewhere))
     return lines
+
+
+def _other_memories_lines(h: hs.Harness, st: cn.Status, elsewhere: list[cn.Opened]) -> list[str]:
+    """Each server or hook of this agent's that opens a memory other than the one shown,
+    and the memory shown when another agent here opens it too: whatever it saves through
+    them goes into that memory, as that agent. Each comes with the way to part them that
+    touches no other agent."""
+    lines: list[str] = []
+    for o in elsewhere:
+        others = cn.who_else_opens(o.db_path, h)
+        whose = f"the memory {' and '.join(others)} uses" if others else f"{o.agent_id}'s memory"
+        lines.append(
+            f"its {o.what} in {o.source} opens {whose} ({o.agent_id}, {o.db_path}), not "
+            f"{st.agent_id}'s: through it {h.label} reads and saves as that agent"
+        )
+    sharing = cn.who_else_opens(_db_of(st), h)
+    if sharing:
+        many = len(sharing) > 1
+        lines.append(
+            f"{' and '.join(sharing)} {'open' if many else 'opens'} this same memory too, so "
+            f"{h.label} and {'they' if many else 'it'} are one agent"
+        )
+    if elsewhere or sharing:
+        lines.append(
+            f"for a memory of its own, take Mnemos out of {h.label} alone (no other agent is "
+            f"touched, and every memory stays where it is), then connect it again: "
+            f"{_uninstall_one(h)}, then mnemos connect {h.key}{_profile_flag(h)} --write"
+        )
+    return lines
+
+
+def _db_of(st: cn.Status) -> str:
+    from .simple_scope import resolve_scope
+
+    return str(Path(resolve_scope(agent_id=st.agent_id, db_path=st.db_path).db_path).expanduser())
+
+
+def _profile_flag(h: hs.Harness) -> str:
+    """`--profile <name>` when this is a Hermes profile, so the command reaches it."""
+    if h.key != "hermes":
+        return ""
+    home = cn.hermes_home()
+    return f" --profile {home.name}" if home.parent.name == "profiles" else ""
+
+
+def _uninstall_one(h: hs.Harness) -> str:
+    return f"mnemos uninstall {h.key}{_profile_flag(h)} --write"
 
 
 def _hours_status(h: hs.Harness, st: cn.Status) -> str:
     if h.key == "claude-code":
-        return "on" if state.quiet_hours_on(st.agent_id) else "off or never asked"
+        return _claude_code_hours(st.agent_id)
     if h.hours is None:
         return f"none: Mnemos has not been tried with {h.label}'s own scheduler"
     if ah.AGENTS.get(h.key):
@@ -250,11 +315,32 @@ def _hours_status(h: hs.Harness, st: cn.Status) -> str:
     )
 
 
-def _hook_line(h: hs.Harness, kind: str, ability: hs.Ability, what: str) -> str:
+# Each hour, as connect's status says it.
+_SHORT_NAMES = {"mine": "own hour", "ours": "our hour", "dream": "dream"}
+
+
+def _claude_code_hours(agent_id: str) -> str:
+    """Claude Code's hours, each as it is: "own hour 08:00, our hour off,
+    dream 03:30", or "off; never asked" / "off; you said no"."""
+    hours = state.hours_now(agent_id)
+    if any(hour["on"] for hour in hours.values()):
+        return ", ".join(
+            f"{_SHORT_NAMES[kind]} {hour['at'] if hour['on'] else 'off'}"
+            for kind, hour in hours.items()
+        )
+    asked = state.hours_choice(agent_id)
+    return "off; you said no" if asked == "no" else "off" if asked == "yes" else "off; never asked"
+
+
+def _hook_line(
+    h: hs.Harness, kind: str, ability: hs.Ability, what: str, elsewhere: list[cn.Opened] = (),
+) -> str:
     if kind == "cannot":
         return f"can't here: {ability.how} ({ability.proof})"
     if kind == "set":
         return f"set ({ability.proof})"
+    if any(o.what == f"{what} hook" for o in elsewhere):
+        return f"not for this memory: its {what} hook opens another memory (see below)"
     return f"not set ({ability.proof}): {ability.how}"
 
 
@@ -283,6 +369,9 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
     from .shared_memory import enabled
     _say("Shared memory: this agent can read and add to the machine's shared memory."
          if enabled() else "Shared memory: off for this server (MNEMOS_SHARED_MEMORY=off).")
+    words_only = _meaning_line()
+    if words_only:
+        _say(words_only)
     if h.key == "hermes":
         for line in [*_other_profiles(), *_sharing_a_memory(scope)]:
             _say(line)
@@ -297,10 +386,26 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
         and (getattr(args, "agent_id", None) or getattr(args, "db_path", None))
         and not _can_leave_a_shared_memory(h)
     ):
-        _say(
-            f"{h.label} already has a Mnemos server, for another memory. I don't move a memory "
-            "that is already in use. To change it: mnemos uninstall --write, then connect again."
+        again = " ".join(
+            f"{flag} {shlex.quote(str(value))}"
+            for flag, value in (("--agent-id", getattr(args, "agent_id", None)),
+                                ("--db-path", getattr(args, "db_path", None)))
+            if value
         )
+        from .simple_scope import resolve_scope
+
+        held_agent, held_db = cn.existing_scope(h) or (None, None)
+        held = resolve_scope(agent_id=held_agent, db_path=held_db)
+        _say(
+            f"{h.label} already has a Mnemos server, for another memory ({held.agent_id}, "
+            f"{_db(held)}). I don't move a memory that is already in use."
+        )
+        _say(
+            f"To give {h.label} this one instead, take Mnemos out of {h.label} alone, then connect "
+            f"it again. No other agent is touched, and every memory stays where it is:"
+        )
+        _say(f"  {_uninstall_one(h)}")
+        _say(f"  mnemos connect {h.key}{_profile_flag(h)}{' ' + again if again else ''} --write")
         return 1
     if st.borrowed is not None:
         _say(
@@ -324,7 +429,7 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
 
     if getattr(args, "hours", False) and not (h.hours is not None and ah.AGENTS.get(h.key)):
         if h.key == "claude-code":
-            _say("Claude Code's quiet hours are set with: mnemos daemon install --hours --write")
+            _say("Claude Code's quiet hours are chosen one by one with: mnemos hours")
         else:
             _say(f"--hours: nothing to schedule for {h.label}. " + _hours_gaps(h)[0])
         _say()
@@ -344,7 +449,7 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
     if not write:
         _gaps(h, st)
         _say()
-        _say(f"Re-run with --write to do it: mnemos connect {h.key} --write")
+        _say(f"Re-run with --write to do it: {_rerun(h, args)}")
         return 0
     if not cn.on_this_machine(h) and h.key != "hermes":
         _say(f"`{h.command}` isn't on this machine's PATH, so I won't write for it. "
@@ -367,6 +472,43 @@ def _one(h: hs.Harness, args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _meaning_line() -> str:
+    """One line when recall here would match words only, with how to turn
+    meaning on; ``""`` when it would match meaning too, or that can't be told
+    (``meaning_off`` looks at what is installed and loads nothing)."""
+    try:
+        from .interface.context_packet import TURN_MEANING_ON
+        from .store.embedding_index import meaning_off
+
+        reason = meaning_off()
+    except Exception:
+        return ""
+    if not reason:
+        return ""
+    how = TURN_MEANING_ON.get(reason)
+    fix = f"To turn it on: {how}" if how else "mnemos doctor says why"
+    return f"Meaning search: off here, so recall will match words only. {fix}"
+
+
+def _rerun(h: hs.Harness, args: argparse.Namespace) -> str:
+    """The command that was run, with --write: every flag given kept, the
+    hours' and the scope's among them, so running it does what the preview
+    said."""
+    words = ["mnemos", "connect", h.key]
+    for flag in ("--db-path", "--agent-id", "--person-id", "--project-scope"):
+        value = getattr(args, flag[2:].replace("-", "_"), None)
+        if value is not None:
+            words += [flag, str(value)]
+    if getattr(args, "name", "mnemos") not in (None, "mnemos"):
+        words += ["--name", args.name]
+    if getattr(args, "profile", None):
+        words += ["--profile", args.profile]
+    for flag in ("--no-prompt", "--no-stop", "--no-upkeep", "--hours", "--no-hours", "--agent-safe"):
+        if getattr(args, flag[2:].replace("-", "_"), False):
+            words.append(flag)
+    return shlex.join([*words, "--write"])
+
+
 def _gaps(h: hs.Harness, st: cn.Status) -> None:
     """What this agent will not have, said plainly, with what it does instead."""
     out: list[str] = []
@@ -387,13 +529,18 @@ def _gaps(h: hs.Harness, st: cn.Status) -> None:
     out.extend(_hours_gaps(h))
     for note in h.notes:
         out.append(note)
+    if not out:
+        return
     _say("What it will not have:")
     for line in out:
         _say(f"  - {line}")
 
 
 def _hours_gaps(h: hs.Harness) -> list[str]:
-    """What this agent's quiet hours are, said plainly (none are on unless asked for)."""
+    """What this agent's quiet hours are, said plainly (none are on unless asked for).
+    Nothing for Claude Code: its hours run, walled in, and its status line says each."""
+    if h.key == "claude-code":
+        return []
     if h.hours is None:
         return [f"Quiet hours (the agent's own time between sessions) aren't offered for {h.label}."]
     if ah.AGENTS.get(h.key):
@@ -409,6 +556,15 @@ def _hours_gaps(h: hs.Harness) -> list[str]:
             + (" Hermes fires its jobs only while its gateway runs (hermes gateway install)."
                if h.key == "hermes" else "")
         ]
+    if h.key == "codex":
+        return [
+            "Codex can run the agent's dream by itself, a short time each night over its memory, "
+            "walled in to its memory's own tools: mnemos hours runner codex --write, then mnemos "
+            "hours on dream --write. It runs on your Codex account, so it uses some of its usage, "
+            "and what the agent thinks over in it goes to OpenAI. Its own hour and our hour don't "
+            "run by themselves in Codex: they can be handed to it in a session (mnemos life --hour "
+            "mine --handoff), on that session's model."
+        ]
     why = h.hours.runner.why if h.hours.runner else ""
     return [
         f"Quiet hours don't run by themselves for {h.label}: it has no scheduler Mnemos uses, and "
@@ -416,6 +572,18 @@ def _hours_gaps(h: hs.Harness) -> list[str]:
         f"(mnemos life --hour mine --handoff); it is taken in that session, on its model, so it "
         f"spends what the session spends and what the agent thinks over goes to {h.hours.vendor}."
     ]
+
+
+# Where each job's reply goes (``agent_hours``: Hermes's ``--deliver local``,
+# OpenClaw's ``--no-deliver``), and what a Hermes job made this way can use.
+_REPLIES = {
+    "hermes": "each reply is kept on this machine and sent to no one",
+    "openclaw": "each reply is sent to no chat or channel",
+}
+_HERMES_NOT_LIMITED = (
+    "Jobs made this way aren't limited to the memory: they run with every tool Hermes gives "
+    "its scheduled jobs. The agent can make limited ones itself in its next session."
+)
 
 
 def _hours_steps(h: hs.Harness, scope, args) -> list[tuple[str, object]]:
@@ -432,10 +600,11 @@ def _hours_steps(h: hs.Harness, scope, args) -> list[tuple[str, object]]:
     if getattr(args, "hours", False):
         if h.hours is None or not ah.AGENTS.get(h.key):
             return []
-        return [(
-            f"schedule the quiet hours in {h.label}'s own scheduler (3 jobs; replies go nowhere)",
-            lambda: _hours_on(h, scope),
-        )]
+        said = (f"schedule the quiet hours in {h.label}'s own scheduler (3 jobs; "
+                f"{_REPLIES.get(h.key, 'replies go to no one')})")
+        if h.key == "hermes":
+            said += f". {_HERMES_NOT_LIMITED}"
+        return [(said, lambda: _hours_on(h, scope))]
     if getattr(args, "no_hours", False) and h.hours is not None and ah.AGENTS.get(h.key):
         return [(f"remove the quiet hours from {h.label}'s scheduler", lambda: _hours_off(h, scope))]
     return []
@@ -447,6 +616,7 @@ def _hours_on(h: hs.Harness, scope) -> tuple[bool, str]:
         state.record_hours_choice(scope.agent_id, "yes")
         if h.key == "hermes":
             message += "\nHermes fires them only while its gateway runs: hermes gateway install"
+            message += f"\n{_HERMES_NOT_LIMITED}"
     return ok, message
 
 
@@ -480,15 +650,19 @@ def _plan(h: hs.Harness, st: cn.Status, args) -> list[tuple[str, object]]:
     if st.mcp != "set":
         steps.append((f"add the Mnemos server to {h.label}", lambda: _add_server(h, scope, name, mnemos)))
     wants_cue = h.cue_event is not None and not getattr(args, "no_prompt", False)
+    wants_keep = h.stop_event is not None and not getattr(args, "no_stop", False)
     if h.key == "openclaw":
         if st.wake != "set":
             steps.append(("add the wake as an OpenClaw bootstrap hook (mnemos-wake)",
                           lambda: _openclaw_hook(scope, mnemos)))
-    elif h.installs_hooks and (st.wake != "set" or (wants_cue and st.cue != "set")):
-        what = "the wake" + (" and the cue" if wants_cue else "")
+    elif h.installs_hooks and (
+        st.wake != "set" or (wants_cue and st.cue != "set") or (wants_keep and st.keep != "set")
+    ):
+        hooks = ["the wake", *(["the cue"] if wants_cue else []), *(["the keep reminder"] if wants_keep else [])]
+        what = hooks[0] if len(hooks) == 1 else ", ".join(hooks[:-1]) + " and " + hooks[-1]
         steps.append((f"add {what} to {h.label}'s hooks", lambda: _hooks(h, scope, args)))
         if h.key == "claude-code":
-            return steps  # its hooks step schedules upkeep and asks about the quiet hours
+            return steps  # its hooks step schedules upkeep and says whether the quiet hours are on
     if upkeep:
         steps.append(("schedule upkeep between sessions", lambda: _upkeep(h, scope, args)))
     return _with_hours(steps, h, scope, args)
@@ -568,8 +742,9 @@ def _hooks(h: hs.Harness, scope, args) -> tuple[bool, str]:
         hooks_command="install", client=h.key, agent_id=scope.agent_id, person_id=None,
         project_scope=None, db_path=_db(scope), timeout=15, settings=None, write=True,
         no_prompt=bool(getattr(args, "no_prompt", False)), prompt=False,
-        # Claude Code's own hooks step also schedules upkeep and asks about the
-        # quiet hours, as it always has; for the others connect does upkeep once.
+        no_stop=bool(getattr(args, "no_stop", False)),
+        # Claude Code's own hooks step also schedules upkeep and says whether the
+        # quiet hours are on (it turns none on); for the others connect does upkeep once.
         no_upkeep=h.key != "claude-code" or bool(getattr(args, "no_upkeep", False)),
     )
     return cli._cmd_hooks(ns) == 0, ""
@@ -603,14 +778,19 @@ def _hermes(scope, st: cn.Status, args) -> tuple[bool, str]:
         install_hermes_plugin,
     )
 
+    from .integrations.hermes.scope import SettingsUnreadable
+
     held_elsewhere = bool(st.provider and st.provider != "mnemos")
     sidecar = held_elsewhere or bool(getattr(args, "agent_safe", False))
-    result = install_hermes_plugin(
-        db_path=_db(scope), agent_id=scope.agent_id, person_id=scope.person_id,
-        project_scope=scope.project_scope,
-        mode=SIDECAR_MODE if sidecar else PROVIDER_MODE,
-        configure_mcp=sidecar, activate=not sidecar, agent_safe=sidecar,
-    )
+    try:
+        result = install_hermes_plugin(
+            db_path=_db(scope), agent_id=scope.agent_id, person_id=scope.person_id,
+            project_scope=scope.project_scope,
+            mode=SIDECAR_MODE if sidecar else PROVIDER_MODE,
+            configure_mcp=sidecar, activate=not sidecar, agent_safe=sidecar,
+        )
+    except SettingsUnreadable as exc:
+        return False, str(exc)  # nothing written
     return not result.warnings, result.summary() + "\nRestart Hermes to load it."
 
 
@@ -622,7 +802,7 @@ def _upkeep(h: hs.Harness, scope, args) -> tuple[bool, str]:
         agent_id=scope.agent_id, person_id=scope.person_id, project_scope=scope.project_scope,
         db_path=_db(scope), no_upkeep=False, identity_command=None,
     )
-    return cli._background_setup(ns, ask_hours=False) == 0, ""
+    return cli._background_setup(ns, say_hours=False) == 0, ""
 
 
 # ── Agents that are not installed here: the setup, marked untested ──

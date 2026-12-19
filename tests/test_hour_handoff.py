@@ -141,10 +141,14 @@ def test_a_hand_off_needs_no_claude(db, home, monkeypatch):
 
 
 def test_a_hand_off_is_the_prompt_the_hour_would_get_after_a_fence(db):
-    from mnemos.life import HANDOFF_KEPT, run_hour
+    from mnemos.life import HANDOFF_KEPT, OFFLINE_LINE, run_hour
 
     work(db)
     wanted = run_hour("ours", db_path=str(db), **SCOPE, dry_run=True, out=io.StringIO())["prompt"]
+    # All but the line saying whether a walled-in hour can go online: a
+    # hand-off is taken with the agent's own tools, and says nothing of it.
+    assert "\n\n" + OFFLINE_LINE + "\n\n" in wanted
+    wanted = wanted.replace("\n\n" + OFFLINE_LINE, "", 1)
 
     record, printed = hand(db)
 
@@ -186,10 +190,8 @@ def test_a_memory_that_is_not_claudes_can_be_handed_an_hour(db):
 
     work(db, model=GPT)
 
-    refused = run_hour("ours", db_path=str(db), **SCOPE)
-    assert refused["status"] == "skipped"
-    assert "The quiet hours run Claude" in refused["reason"]
-
+    # Since 2026-11-28 Mnemos runs its hour too (tests/test_any_model_hours.py);
+    # it can still be handed one, to take in its own session.
     record, printed = hand(db)
     assert record["status"] == "done", record["reason"]
     assert record["model"] == GPT
@@ -295,7 +297,7 @@ def test_the_wake_does_not_report_a_hand_off_as_an_hour(db, home):
 # ── 4. What Mnemos won't run by itself ──
 
 
-@pytest.mark.parametrize("runner", ["codex", "grok", "gemini", "hermes", "openclaw", "pi"])
+@pytest.mark.parametrize("runner", ["grok", "gemini", "hermes", "openclaw", "pi"])
 def test_mnemos_runs_no_hour_it_cannot_wall_in(db, home, runner):
     from mnemos.life import run_hour
 
@@ -316,12 +318,11 @@ def test_grok_is_refused_for_the_reason_it_was_seen(db):
     assert "read /etc/hosts" in record["reason"]
 
 
-def test_codex_and_gemini_are_refused_as_not_shown_walled(db):
+def test_gemini_is_refused_as_not_shown_walled(db):
     from mnemos.life import run_hour
 
-    for runner in ("codex", "gemini"):
-        record = run_hour("dream", db_path=str(db), **SCOPE, runner=runner)
-        assert "has not been shown to limit it to Mnemos's tools" in record["reason"]
+    record = run_hour("dream", db_path=str(db), **SCOPE, runner="gemini")
+    assert "has not been shown to limit it to Mnemos's tools" in record["reason"]
 
 
 def test_an_unknown_runner_is_refused(db):
