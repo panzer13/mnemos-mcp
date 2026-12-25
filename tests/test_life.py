@@ -106,7 +106,55 @@ def test_waiting_says_nothing_when_nothing_waits(db):
         assert run(db, kind, dry_run=True, out=io.StringIO())['prompt'].endswith("What's waiting\n\nNothing.")
 
 
+def test_own_hour_previews_only_its_unread_notes_without_marking_them_read(db):
+    from mnemos.life import _minute
+
+    store = EngramStore(db)
+    try:
+        read = store.write_note('Already seen.', author='agent', kind='noticed', **SCOPE)
+        store.mark_notes_read([read], **SCOPE)
+        store.write_note('Another project.', author='agent', kind='noticed',
+                         **{**SCOPE, 'project_scope': 'elsewhere'})
+        store.write_note('From the person.', author='person', **SCOPE)
+        pending = store.write_note('The ferry moved.\nSecond line.', author='agent',
+                                   kind='noticed', **SCOPE)
+        created = store.get_note(pending, **SCOPE)['created_at']
+    finally:
+        store.close()
+
+    prompt = run(db, dry_run=True, out=io.StringIO())['prompt']
+    assert 'Notes you already left, not yet read' in prompt
+    assert f'- {_minute(created)} · The ferry moved.' in prompt
+    for text in ('Already seen.', 'Another project.', 'From the person.', 'Second line.'):
+        assert text not in prompt
+    # Our hour sees them too: it is the hour for leaving a note.
+    assert f'- {_minute(created)} · The ferry moved.' in run(db, 'ours', dry_run=True, out=io.StringIO())['prompt']
+    assert rows(db, 'SELECT read_at FROM notes WHERE id = ?', (pending,)) == [{'read_at': None}]
+
+
+def test_own_hour_limits_the_preview_to_the_newest_unread_notes(db):
+    from mnemos.life import NOTE_LINES
+
+    store = EngramStore(db)
+    try:
+        for i in range(NOTE_LINES + 1):
+            store.write_note(f'Ferry update {i}.', author='agent', kind='noticed', **SCOPE)
+    finally:
+        store.close()
+
+    prompt = run(db, dry_run=True, out=io.StringIO())['prompt']
+    assert prompt.count('Ferry update') == NOTE_LINES
+    assert 'Ferry update 0.' not in prompt
+    assert f'Ferry update {NOTE_LINES}.' in prompt
+
+
 def test_our_hour_skips_without_work(db, tmp_path):
+    # A note still waiting for the person is context, not work.
+    store = EngramStore(db)
+    try:
+        store.write_note('The ferry moved.', author='agent', kind='noticed', **SCOPE)
+    finally:
+        store.close()
     record = run(db, 'ours')
     assert record['status'] == 'skipped'
     assert record['reason'].startswith('No handoffs or captures since')
@@ -126,6 +174,39 @@ def test_since_is_the_last_done_hour_of_the_same_kind(home):
     folder.mkdir(parents=True)
     (folder / 'hours.jsonl').write_text('\n'.join(json.dumps(r) for r in records) + '\ninvalid\n')
     assert since_for('ours', records) == records[0]['ended_at']
+
+
+@pytest.mark.parametrize('reason', ['Stopped at the time limit (30 minutes).', 'Stopped at the token ceiling (400,000).'])
+def test_an_hour_cut_short_with_nothing_kept_is_not_where_the_next_looks_from(reason):
+    """It counted as any other, so whatever it was woken to look back on was
+    skipped for good: the next one looked only at what came after it."""
+    from mnemos.life import since_for
+
+    looked = {'kind': 'ours', 'status': 'done', 'store': 'live', 'reason': '', 'journal_ids': [], 'note_ids': [],
+              'ended_at': '2026-10-01T01:00:00+00:00'}
+    cut = {**looked, 'reason': reason, 'ended_at': '2026-10-02T01:00:00+00:00'}
+    assert since_for('ours', [looked, cut]) == looked['ended_at']
+    assert since_for('ours', [looked, cut, cut]) == looked['ended_at']
+    # One that had kept something did look, and one that ended by itself did
+    # too, whatever it kept.
+    for kept in ({'journal_ids': ['j1']}, {'note_ids': ['n1']}, {'reason': ''}):
+        assert since_for('ours', [looked, {**cut, **kept}]) == cut['ended_at']
+
+
+def test_the_hour_after_one_cut_short_looks_over_the_same_days(db, monkeypatch):
+    store = EngramStore(db)
+    try:
+        store.write_note('An old note.', author='agent', kind='noticed', **SCOPE)
+    finally:
+        store.close()
+    before = run(db)
+    assert before['status'] == 'done' and not before['reason']
+    monkeypatch.setenv('FAKE_CLAUDE_SCENARIO', 'tokens')
+    cut = run(db, max_tokens=500)
+    assert cut['reason'].startswith('Stopped at the token ceiling') and not cut['journal_ids']
+
+    monkeypatch.delenv('FAKE_CLAUDE_SCENARIO')
+    assert run(db)['since'] == cut['since'] == before['ended_at']
 
 
 def test_ok_hour_records_everything(db, home, tmp_path):
@@ -225,7 +306,7 @@ def test_the_hours_server_is_given_who_signs(db, monkeypatch):
     for name, value in kept_out.items():
         monkeypatch.setenv(name, value)
     mcp = dry_run_mcp(db)
-    assert mcp['env'] == {'MNEMOS_HOUR_ID': 'dry-run', **settings}
+    assert mcp['env'] == {'MNEMOS_HOUR_ID': 'dry-run', 'MNEMOS_SHARED_MODEL': 'off', **settings}
     args = mcp['args']
     assert args[args.index('--db-path') + 1] == str(db)
     assert args[args.index('--agent-id') + 1] == 'claude-code'

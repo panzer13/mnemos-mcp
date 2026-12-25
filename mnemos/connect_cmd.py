@@ -322,12 +322,19 @@ _SHORT_NAMES = {"mine": "own hour", "ours": "our hour", "dream": "dream"}
 def _claude_code_hours(agent_id: str) -> str:
     """Claude Code's hours, each as it is: "own hour 08:00, our hour off,
     dream 03:30", or "off; never asked" / "off; you said no"."""
-    hours = state.hours_now(agent_id)
-    if any(hour["on"] for hour in hours.values()):
+    from .authorship import display_name
+
+    def said(hours: dict) -> str:
         return ", ".join(
             f"{_SHORT_NAMES[kind]} {hour['at'] if hour['on'] else 'off'}"
             for kind, hour in hours.items()
         )
+
+    sets = [("", state.hours_now(agent_id)), *((v, state.hours_now(agent_id, v)) for v in state.hour_versions(agent_id))]
+    on = [f"{display_name(version) or version}'s own: {said(hours)}" if version else said(hours)
+          for version, hours in sets if any(hour["on"] for hour in hours.values())]
+    if on:
+        return "; ".join(on)
     asked = state.hours_choice(agent_id)
     return "off; you said no" if asked == "no" else "off" if asked == "yes" else "off; never asked"
 
@@ -640,12 +647,16 @@ def _plan(h: hs.Harness, st: cn.Status, args) -> list[tuple[str, object]]:
     steps: list[tuple[str, object]] = []
     mnemos = cli_mnemos()
     name = getattr(args, "name", None) or cn.SERVER_NAME
-    upkeep = not st.upkeep and not getattr(args, "no_upkeep", False)
+    allow_upkeep = not getattr(args, "no_upkeep", False)
+    upkeep = not st.upkeep and allow_upkeep
+    upkeep_step = "schedule upkeep between sessions"
+    if h.key == "claude-code":
+        upkeep_step += " (regular and nightly passes, if supported)"
     if h.key == "hermes":
         if _hermes_step_needed(st, args):
             steps.append((_hermes_text(st, args), lambda: _hermes(scope, st, args)))
         if upkeep:
-            steps.append(("schedule upkeep between sessions", lambda: _upkeep(h, scope, args)))
+            steps.append((upkeep_step, lambda: _upkeep(h, scope, args)))
         return _with_hours(steps, h, scope, args)
     if st.mcp != "set":
         steps.append((f"add the Mnemos server to {h.label}", lambda: _add_server(h, scope, name, mnemos)))
@@ -660,11 +671,16 @@ def _plan(h: hs.Harness, st: cn.Status, args) -> list[tuple[str, object]]:
     ):
         hooks = ["the wake", *(["the cue"] if wants_cue else []), *(["the keep reminder"] if wants_keep else [])]
         what = hooks[0] if len(hooks) == 1 else ", ".join(hooks[:-1]) + " and " + hooks[-1]
-        steps.append((f"add {what} to {h.label}'s hooks", lambda: _hooks(h, scope, args)))
+        # Claude Code's hooks can schedule upkeep again when repairing a partial install.
+        with_upkeep = h.key == "claude-code" and allow_upkeep
+        text = f"add {what} to {h.label}'s hooks"
+        if with_upkeep:
+            text += f", and {upkeep_step}"
+        steps.append((text, lambda: _hooks(h, scope, args, with_upkeep=with_upkeep)))
         if h.key == "claude-code":
             return steps  # its hooks step schedules upkeep and says whether the quiet hours are on
     if upkeep:
-        steps.append(("schedule upkeep between sessions", lambda: _upkeep(h, scope, args)))
+        steps.append((upkeep_step, lambda: _upkeep(h, scope, args)))
     return _with_hours(steps, h, scope, args)
 
 
@@ -735,7 +751,7 @@ def _add_server(h: hs.Harness, scope, name: str, mnemos: str) -> tuple[bool, str
     return False, f"I don't know how to add a server to {h.label}."
 
 
-def _hooks(h: hs.Harness, scope, args) -> tuple[bool, str]:
+def _hooks(h: hs.Harness, scope, args, *, with_upkeep: bool) -> tuple[bool, str]:
     from . import cli
 
     ns = argparse.Namespace(
@@ -743,9 +759,7 @@ def _hooks(h: hs.Harness, scope, args) -> tuple[bool, str]:
         project_scope=None, db_path=_db(scope), timeout=15, settings=None, write=True,
         no_prompt=bool(getattr(args, "no_prompt", False)), prompt=False,
         no_stop=bool(getattr(args, "no_stop", False)),
-        # Claude Code's own hooks step also schedules upkeep and says whether the
-        # quiet hours are on (it turns none on); for the others connect does upkeep once.
-        no_upkeep=h.key != "claude-code" or bool(getattr(args, "no_upkeep", False)),
+        no_upkeep=not with_upkeep,
     )
     return cli._cmd_hooks(ns) == 0, ""
 

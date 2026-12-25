@@ -74,7 +74,7 @@ class CrossAgentBridge:
             return []
 
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, list):
                 return data
             return data.get("agents", [])
@@ -118,20 +118,24 @@ class CrossAgentBridge:
                 continue
 
             try:
-                content = context_path.read_text()
+                content = context_path.read_text(encoding="utf-8")
                 agent_contexts[name] = content
 
                 # Write per-agent summary to shared dir
                 summary_path = self._shared_dir / f"{name}-context.md"
-                old_content = summary_path.read_text() if summary_path.exists() else ""
+                # Only compared: one an older Mnemos wrote on Windows, in the
+                # ANSI code page, is rewritten as UTF-8 rather than stopping the sync.
+                old_content = (summary_path.read_text(encoding="utf-8", errors="replace")
+                               if summary_path.exists() else "")
 
                 if content != old_content:
-                    summary_path.write_text(content)
+                    summary_path.write_text(content, encoding="utf-8")
                     result["changes"].append(f"{name}: context updated")
 
                 result["agents_synced"] += 1
 
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:
+                # An agent's own file that isn't UTF-8 skips that agent alone.
                 result["changes"].append(f"{name}: read error — {e}")
                 result["agents_skipped"] += 1
 
@@ -140,9 +144,10 @@ class CrossAgentBridge:
             combined = self._build_combined_context(agent_contexts)
             combined_path = self._shared_dir / "cross-agent-context.md"
 
-            old_combined = combined_path.read_text() if combined_path.exists() else ""
+            old_combined = (combined_path.read_text(encoding="utf-8", errors="replace")
+                            if combined_path.exists() else "")
             if combined != old_combined:
-                combined_path.write_text(combined)
+                combined_path.write_text(combined, encoding="utf-8")
                 result["changes"].append("cross-agent-context.md updated")
 
             # Also write to each agent's workspace for easy access
@@ -153,7 +158,7 @@ class CrossAgentBridge:
                 agent_context_dir = Path(workspace).expanduser() / "memory"
                 if agent_context_dir.is_dir():
                     try:
-                        (agent_context_dir / "cross-agent-context.md").write_text(combined)
+                        (agent_context_dir / "cross-agent-context.md").write_text(combined, encoding="utf-8")
                     except OSError:
                         pass
 
@@ -301,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
         agents = []
         if config_path.exists():
             try:
-                data = json.loads(config_path.read_text())
+                data = json.loads(config_path.read_text(encoding="utf-8"))
                 agents = data if isinstance(data, list) else data.get("agents", [])
             except (json.JSONDecodeError, OSError):
                 pass
@@ -312,7 +317,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         agents.append({"name": args.name, "workspace": args.workspace})
-        config_path.write_text(json.dumps(agents, indent=2))
+        config_path.write_text(json.dumps(agents, indent=2), encoding="utf-8")
         print(f"Added agent '{args.name}' with workspace '{args.workspace}'")
         return 0
 
