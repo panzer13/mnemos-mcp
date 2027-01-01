@@ -250,6 +250,14 @@ FADED_ARCHIVE_REASONS = ("decay_below_threshold", "low_accessibility")
 EARLY_LESSON_ARCHIVE_REASON = "drawn before its memory faded"
 RECALLABLE_ARCHIVE_REASONS = FADED_ARCHIVE_REASONS + (EARLY_LESSON_ARCHIVE_REASON,)
 
+# A memory (as ``e``) no correction has replaced. One replaced and later brought
+# back by older code can fade in its turn: its reason then says it faded, and
+# only its lineage says why it must not come back.
+_NEVER_REPLACED = (
+    "COALESCE(CASE WHEN json_valid(e.lineage) "
+    "THEN json_extract(e.lineage, '$.superseded_by') END, '') = ''"
+)
+
 # Why a memory is in the archive when its person let it go: `mnemos forget`,
 # run by the person rather than in an agent's shell. Like the agent's forget it
 # was chosen, so it is not recallable and never comes back. The agent's next
@@ -321,6 +329,13 @@ _NOTE_MEMORY_JOIN = "LEFT JOIN engrams m ON m.id = h.graduated_to_engram_id"
 # of its own (a handoff, a report, an answer kept open, a note that only
 # references a memory) is live while it is active.
 _NOTE_LIVE = "h.active = 1 AND (m.id IS NULL OR m.state NOT IN ('dormant', 'archived'))"
+# A note whose words are still there to correct: its memory, if it has one, is
+# in use or only faded, not let go of or replaced on its own.
+_NOTE_HELD = (
+    "(m.id IS NULL OR m.state != 'archived' OR EXISTS ("
+    "SELECT 1 FROM archive a WHERE a.id = m.id AND a.archive_reason IN "
+    f"({', '.join('?' for _ in RECALLABLE_ARCHIVE_REASONS)})))"
+)
 # A note's own words, for a query that holds it as ``h``: its content without
 # a reflection added to it later (the runtime appends one after a blank line,
 # as "What this changed: ...").
@@ -1970,10 +1985,13 @@ class EngramStore:
             # a copy of a real store rewrote 29,379 version rows.
             self._append_versions_no_commit(conn, engram, changed=changed)
 
-    def save_fading(self, engrams: Iterable[Engram]) -> int:
+    def save_fading(
+        self, engrams: Iterable[Engram], *, skipped: set[str] | None = None,
+    ) -> int:
         """Write what a decay pass changes in each of ``engrams``: its
         accessibility, strength, stability and state, and nothing else, all
-        in one transaction. Returns how many were written.
+        in one transaction. Return how many were written and, if requested,
+        collect the IDs skipped because they were archived or removed.
 
         ``save_engram`` rewrites a memory whole: the row, its word index entry
         (a delete that reads the whole index, since the id is not indexed
@@ -1988,12 +2006,20 @@ class EngramStore:
         if not rows:
             return 0
         with self.transaction() as conn:
-            conn.executemany(
+            result = conn.executemany(
                 "UPDATE engrams SET accessibility = ?, strength = ?, stability = ?, state = ? "
-                "WHERE id = ?",
+                "WHERE id = ? AND state != 'archived'",
                 rows,
             )
-        return len(rows)
+            # Only a competing withdrawal or deletion needs another lookup.
+            # Check under the same lock so a later change cannot affect the report.
+            if skipped is not None and result.rowcount < len(rows):
+                for *_, memory_id in rows:
+                    if not conn.execute(
+                        "SELECT 1 FROM engrams WHERE id = ? AND state != 'archived'", (memory_id,),
+                    ).fetchone():
+                        skipped.add(memory_id)
+            return result.rowcount
 
     def engram_visible_in_scope(
         self,
@@ -2612,6 +2638,18 @@ class EngramStore:
 
     # ── Connections ──
 
+    def save_discovered_connection(self, source_id: str, edge: Connection) -> bool:
+        """Commit just the edge if both endpoints are still active."""
+        with self.transaction() as conn:
+            live = conn.execute(
+                "SELECT count(*) FROM engrams WHERE id IN (?, ?) AND state = 'active'",
+                (source_id, edge.target_id),
+            ).fetchone()[0]
+            if live != 2:
+                return False
+            self._save_connection_no_commit(conn, source_id, edge)
+            return True
+
     def save_connection(self, source_id: str, conn_obj: Connection) -> None:
         """Save a typed connection (with auto-commit)."""
         with self.transaction() as conn:
@@ -2978,11 +3016,17 @@ class EngramStore:
 
     # ── Archive ──
 
-    def archive_engram(self, engram: Engram, reason: str = "low_accessibility") -> None:
-        """Move engram to cold storage."""
+    def archive_engram(self, engram: Engram, reason: str = "low_accessibility") -> bool:
+        """Archive the memory. Return False if a fade lost to an earlier removal."""
         from datetime import datetime, timezone
 
         with self.transaction() as conn:
+            # Only natural fading must yield to a prior archive. Explicit
+            # withdrawal can still close a previously recoverable memory.
+            if reason in FADED_ARCHIVE_REASONS and not conn.execute(
+                "SELECT 1 FROM engrams WHERE id = ? AND state != 'archived'", (engram.id,)
+            ).fetchone():
+                return False
             conn.execute(
                 "INSERT OR REPLACE INTO archive "
                 "(id, content, content_at_encoding, kind, tags, "
@@ -3009,6 +3053,7 @@ class EngramStore:
                 "DELETE FROM reflection_queue WHERE target_id = ? AND answered_at IS NULL",
                 (engram.id,),
             )
+            return True
 
     def search_archive(self, query: str, limit: int = 20) -> list[dict]:
         """Search archived engrams by content (for resharpen)."""
@@ -3028,6 +3073,31 @@ class EngramStore:
             (engram_id,),
         ).fetchone()
         return None if row is None else row[0]
+
+    def meaning_kept_from_before(self, impact: str | None, supersedes: Iterable[str]) -> bool:
+        """Whether what a corrected memory meant was kept from the one it
+        replaced, not written with the correction: one of those it
+        ``supersedes`` meant the same, word for word. A correction without an
+        impact keeps the old one, which was about the old words, and may no
+        longer hold of the new."""
+        meant, replaced = (impact or "").strip(), [str(item) for item in supersedes or []]
+        if not meant or not replaced:
+            return False
+        marks = ",".join("?" * len(replaced))
+        return any(
+            (row[0] or "").strip() == meant for row in self._get_conn().execute(
+                f"SELECT impact FROM engrams WHERE id IN ({marks})", replaced,
+            )
+        )
+
+    def one_line_words(self, engram: Engram) -> str:
+        """What a view with one line for a memory shows: its lesson, or its own
+        words when it has none. Its own words too when the lesson was kept from
+        before a correction: it was about the old words, and alone it reads as
+        what the memory says now."""
+        if engram.content and self.meaning_kept_from_before(engram.impact, engram.lineage.supersedes):
+            return engram.content
+        return engram.impact or engram.content
 
     def archived_at(self, engram_id: str) -> str | None:
         """When an archived engram went into the archive, or None when it is
@@ -3062,7 +3132,7 @@ class EngramStore:
             "SELECT e.* FROM engrams e JOIN archive a ON a.id = e.id "
             "WHERE e.state = 'archived' AND e.owner_agent_id = ? "
             "AND e.person_id = ? AND e.project_scope = ? "
-            f"AND a.archive_reason IN ({reasons})"
+            f"AND a.archive_reason IN ({reasons}) AND {_NEVER_REPLACED}"
         )
         params: list[Any] = [agent_id, person_id, project_scope, *RECALLABLE_ARCHIVE_REASONS]
         if before_id is not None:
@@ -3081,7 +3151,7 @@ class EngramStore:
             "SELECT COUNT(*) FROM engrams e JOIN archive a ON a.id = e.id "
             "WHERE e.state = 'archived' AND e.owner_agent_id = ? "
             "AND e.person_id = ? AND e.project_scope = ? "
-            f"AND a.archive_reason IN ({reasons})",
+            f"AND a.archive_reason IN ({reasons}) AND {_NEVER_REPLACED}",
             (agent_id, person_id, project_scope, *RECALLABLE_ARCHIVE_REASONS),
         ).fetchone()
         return int(row[0]) if row else 0
@@ -4090,6 +4160,7 @@ class EngramStore:
         include_inactive: bool = False,
         exclude_kinds: tuple[str, ...] = (),
         live_only: bool = True,
+        held_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Search scoped hypomnema entries by text, confidence, and salience.
 
@@ -4103,8 +4174,9 @@ class EngramStore:
         it, and comes back when it does. ``live_only=False`` searches every
         active note, whatever its memory's state, for finding what a
         correction or a forget names: a pair that went quiet still holds its
-        words, and waking it would bring them back. ``include_inactive``
-        searches every note.
+        words, and waking it would bring them back. ``held_only`` leaves out,
+        before the limit, a note whose memory was let go of or replaced without
+        it (``_NOTE_HELD``). ``include_inactive`` searches every note.
         """
         conn = self._get_conn()
         sql = (
@@ -4114,6 +4186,9 @@ class EngramStore:
         params: list[Any] = [agent_id, person_id, project_scope]
         if not include_inactive:
             sql += f" AND {_NOTE_LIVE}" if live_only else " AND h.active = 1"
+        if held_only:
+            sql += f" AND {_NOTE_HELD}"
+            params.extend(RECALLABLE_ARCHIVE_REASONS)
         kinds = [kind for kind in exclude_kinds if kind in VALID_HYPO_ENTRY_KINDS]
         if kinds:
             sql += f" AND h.entry_kind NOT IN ({', '.join('?' for _ in kinds)})"

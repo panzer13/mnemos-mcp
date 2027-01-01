@@ -1,7 +1,81 @@
 # Changelog
 
-## Unreleased
+## 0.9.1 (2026-12-31)
 
+The main fixes are to correcting and forgetting. If an older Mnemos brought back a memory you had
+corrected, let go of it with this version: until now, naming it by its id let go of the newer one.
+
+Sessions keep the code they started with, so restart them after updating, and update everything that
+opens the same memory. Once this version has opened one, 0.9.0 still writes to it but leaves its
+upkeep alone. The Hermes plugin moves with it (`mnemos-continuity>=0.9.1,<0.10`).
+
+- **A late correction no longer replaces what you've let go of.** Writing a correction takes a moment.
+  If the memory is let go of, replaced, changed or brought back from the archive in that moment,
+  nothing is saved and the answer says so. If it only goes quiet or fades, it's corrected as before.
+  Correcting a memory you had already let go of, by its id, used to save the words as a new one; now
+  it saves nothing, and says that too. And a recall that overlaps a forget or a correction can't
+  bring the old memory back. Restart your sessions and workers together after updating: older ones
+  still take corrections, without these checks. Maintenance rule 31. (#45, by @quippy-dev)
+- **A memory in use is the one its id names.** An older Mnemos could bring back a memory that a
+  correction had replaced. Forgetting or correcting it by its memory id acted on the newer version,
+  and left the old one in use. Now it acts on the one you named.
+- **A backup opens the file you chose, whatever its name.** With a `#`, a `?` or a `%20` in the name,
+  backing up, inspecting or restoring could open the file beside it, or none. (#46, by @quippy-dev) A
+  quiet hour that works on a copy had the same slip.
+- **The shared pool looks through the whole pool.** `SharedPool.get_shared` asked for one kind of
+  memory filtered after it had counted to the limit, so a match behind enough memories of another
+  kind was never returned. Kind, visibility and state are all part of the search now. (#47, by
+  @jiangwang887)
+- **The guides say what meaning search really downloads.** Over 3 GB on Linux, and how to install it
+  in about 350 MB instead; how to bring in the memories kept before it was there; and why a command
+  on its own is slower than a session. (Reported in #23 and #24)
+
+## 0.9.0 (2026-12-28)
+
+**If your agent has an hour of its own on Linux, update.** The first two entries say why.
+
+Most of the rest is about whose a memory is. When a new version of a model wakes in the memory the
+last one kept, each can now hold its own beliefs and have its own quiet hours, and still share what
+happened. What you forget or correct stays that way: upkeep no longer brings it back, and the old
+lesson no longer speaks for the new words. Sessions open side by side share one copy of the search
+model, and the memories meant to come with a message arrive in time.
+
+This is 0.9.0 and not 0.8.1 because two things change under an existing install. On Linux an agent's
+own hour needs `bubblewrap` and `socat`, and doesn't start without them. And a memory this version
+has opened, 0.8.0 still writes to but leaves its upkeep alone. Sessions keep the code they started
+with, so restart them after updating. The Hermes plugin moves with it
+(`mnemos-continuity>=0.9.0,<0.10`); a plugin pinned at 0.8.0 keeps `<0.9`, so Hermes installs 0.9.0
+only once its catalog pin moves.
+
+- **An hour with a shell only runs fenced in.** An agent's own hour has a shell, and Mnemos relies on
+  Claude Code's sandbox to keep it off the network and in its studio. On Linux without `bubblewrap`
+  or `socat` that sandbox can't start, and Claude Code went on without it, saying so only where no
+  one looked. The hour now doesn't start there, and its record says what to install. If your agent
+  has its own hour on Linux, update. On a Mac the sandbox is built in, and this didn't happen.
+- **Your keys stay out of the hours.** An hour was given the whole environment it was started from.
+  Now it isn't given your ssh and gpg agents, or variables that name a token, a password or a key,
+  and its shell sees only the few it needs. Hours on a schedule start with almost none of these; one
+  started by hand, or by an app, had whatever you had. (Reported privately, with the fix, by
+  eldritch-fool and their Claude.)
+- **A memory you forget during upkeep stays forgotten.** Upkeep reads your memories, then works
+  through them, and saved some of them whole from what it had read. One you forgot or corrected in
+  between came back, or was marked as only faded. Now every step checks first: linking, fading, the
+  softening of old words, and the lessons drawn from them. A memory you've withdrawn teaches nothing,
+  and the agent isn't asked about it. What faded on its own can still be brought back by its id.
+  Restart your sessions and workers together, so no older pass is still running. A memory that already
+  came back this way has to be forgotten again. Maintenance rule 30: once a store has been opened by
+  this version, older ones leave its upkeep alone. (#39, by @quippy-dev)
+- **A correction isn't answered with the old lesson.** A correction that doesn't say what it changes
+  keeps what the memory meant before. So after "Kit avoids flying" became "the fastest trip, flights
+  included", a message about flights still brought only "Exclude flights." It brings the corrected words
+  now, and recalling the memory by its id says the lesson is from before the correction and may no
+  longer hold. An agent woke to "Exclude flights." too, as something it had just learned: now it wakes
+  to the corrected words, with the old lesson after them, marked the same way. A lesson written with
+  the correction shows as it always did. (#40, by @quippy-dev; the waking half reported by @Staceymoe,
+  #44)
+- **`text` and `content` both work when an agent writes.** Some of Mnemos's tools call the words
+  `content` and some `text`, and an agent that used the other name got an error, and its words weren't
+  kept. (#41, by @deng-weilin; closes #20)
 - **Each version of a model can hold its own beliefs.** A new Opus woke in the memory the last one
   had been keeping, was handed its beliefs as "what i've come to see", and took its quiet hours
   with one signed note. That's right for a mind that is itself across versions, which every

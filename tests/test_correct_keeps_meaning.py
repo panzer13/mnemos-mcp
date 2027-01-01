@@ -28,7 +28,7 @@ import sys
 import anyio
 import pytest
 
-from mnemos.simple_runtime import MnemosRuntime
+from mnemos.simple_runtime import MnemosRuntime, NothingChanged
 from mnemos.mcp_compat import wire
 
 ORIGINAL = "She got a writing residency in Lisbon: six weeks, starting in March."
@@ -51,6 +51,401 @@ def db(tmp_path):
 
 def _runtime(db):
     return MnemosRuntime(db_path=db, agent_id="t", person_id="p", project_scope="g")
+
+
+@pytest.mark.parametrize("person", [True, False], ids=["person", "agent"])
+def test_a_late_edit_cannot_follow_a_correction_into_a_forget(db, person, monkeypatch):
+    rt = _runtime(db)
+    try:
+        saved = rt.capture(ORIGINAL, impact=MEANING)
+        first = saved.split("Memory ID: ")[1].split()[0]
+        old_note = saved.split("Continuity note ID: ")[1].split()[0]
+        updated = rt.correct(CORRECTED, target_id=first)
+        latest = re.search(r"captured correction (engram_\w+)", updated)[1]
+        note = updated.split("Continuity note ID: ")[1].split()[0]
+        rt.capture("The copper kettle is in the kitchen.")
+        if person:
+            rt.forget_memory(latest, person=True)
+        else:
+            rt.correct("", target_id=latest, action="forget")
+    finally:
+        rt.close()
+
+    rt = _runtime(db)
+    try:
+        rt._ensure_init()
+
+        def unexpected_prepare(**kwargs):
+            pytest.fail("A withdrawn target reached the encoder")
+
+        monkeypatch.setattr(rt._encoder, "prepare", unexpected_prepare)
+        for target in (first, latest, old_note, note):
+            reply = rt.correct("Late edit.", target_id=target, query="copper kettle", impact=NEW_MEANING)
+            assert "no longer held" in reply
+        assert _live(db, "copper kettle")
+    finally:
+        rt.close()
+
+
+def _correction_with_lesson(rt):
+    first = rt.capture(ORIGINAL).split("Memory ID: ")[1].split()[0]
+    reply = rt.correct(CORRECTED, target_id=first, impact=NEW_MEANING)
+    memory = re.search(r"captured correction (engram_\w+)", reply)[1]
+    note = reply.split("Continuity note ID: ")[1].split()[0]
+    lesson = re.search(r"lesson about the mistake: (engram_\w+)", reply)[1]
+    return memory, note, lesson
+
+
+def test_forget_cleans_up_a_live_note_when_only_its_memory_was_archived(db):
+    rt = _runtime(db)
+    try:
+        memory, note, lesson = _correction_with_lesson(rt)
+        # The advanced forget tool archives the memory on its own.
+        rt._store.archive_engram(rt._store.get_engram(memory), reason="user_requested")
+        rt.correct("", target_id=note, action="forget")
+        assert not rt._store.get_hypomnema_entry(note, **rt._scope_args())["active"]
+        assert rt._store.get_engram(lesson).state == "archived"
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("via", ["person", "query", "faded", "faded-older"])
+def test_forget_losing_to_an_edit_leaves_the_lesson_alone(db, monkeypatch, via):
+    rt, other = _runtime(db), _runtime(db)
+    try:
+        current, _, lesson = _correction_with_lesson(rt)
+        faded = via in ("faded", "faded-older")
+        if faded:
+            rt._store.archive_engram(rt._store.get_engram(current), reason="decay_below_threshold")
+        if via == "faded-older":
+            monkeypatch.setattr(other, "_older_than_store", lambda: 999)
+        begin = rt._store._begin_immediate
+
+        def edit_before_lock():
+            monkeypatch.setattr(rt._store, "_begin_immediate", begin)
+            if faded:
+                other.correct("The residency starts in May.", target_id=current)
+            else:
+                other.correct_memory(current, "The residency starts in May.", person=True)
+            begin()
+
+        monkeypatch.setattr(rt._store, "_begin_immediate", edit_before_lock)
+        if via == "person":
+            with pytest.raises(NothingChanged):
+                rt.forget_memory(current, person=True)
+        else:
+            reply = rt.correct("", query=QUERY, action="forget")
+            assert "Nothing was archived" in reply
+        assert rt._store.get_engram(lesson).state == "active"
+        assert _live(db, "starts in May") == (NEW_MEANING, "agent")
+    finally:
+        rt.close()
+        other.close()
+
+
+def test_a_natural_fade_still_allows_correction(db):
+    rt = _runtime(db)
+    try:
+        saved = rt.capture(ORIGINAL, impact=MEANING)
+        first = saved.split("Memory ID: ")[1].split()[0]
+        note = saved.split("Continuity note ID: ")[1].split()[0]
+        rt._store.archive_hypomnema_entry(note, reason="expired", **rt._scope_args())
+        rt._store.archive_engram(rt._store.get_engram(first), reason="decay_below_threshold")
+        rt.correct(CORRECTED, target_id=first)
+        assert _live(db, "five weeks") == (MEANING, "agent")
+    finally:
+        rt.close()
+
+
+def test_recall_during_a_correction_cannot_leave_two_live_memories(db, monkeypatch):
+    rt = _runtime(db)
+    other = _runtime(db)
+    try:
+        saved = rt.capture(ORIGINAL, impact=MEANING)
+        first = saved.split("Memory ID: ")[1].split()[0]
+        rt._store.archive_engram(rt._store.get_engram(first), reason="decay_below_threshold")
+        prepare = rt._encoder.prepare
+
+        def recall_during_edit(**kwargs):
+            replacement = prepare(**kwargs)
+            assert ORIGINAL in other.recall(first)
+            assert other._store.get_engram(first).state == "active"
+            return replacement
+
+        monkeypatch.setattr(rt._encoder, "prepare", recall_during_edit)
+        reply = rt.correct(CORRECTED, target_id=first)
+        assert _live(db, "Lisbon") == (MEANING, "agent")
+        assert "changed" in reply
+    finally:
+        rt.close()
+        other.close()
+
+
+@pytest.mark.parametrize("via", ["id", "query", "person"])
+@pytest.mark.parametrize("action", ["forget", "update", "mark_standing"])
+def test_a_correction_checks_again_after_preparation(db, monkeypatch, via, action):
+    rt = _runtime(db)
+    other = _runtime(db)
+    try:
+        saved = rt.capture(ORIGINAL, impact=MEANING)
+        first = saved.split("Memory ID: ")[1].split()[0]
+        prepare = rt._encoder.prepare
+
+        def competing_write(**kwargs):
+            replacement = prepare(**kwargs)
+            other.correct(CORRECTED if action == "update" else "", target_id=first, action=action)
+            return replacement
+
+        monkeypatch.setattr(rt._encoder, "prepare", competing_write)
+        if via == "person":
+            with pytest.raises(NothingChanged, match="changed"):
+                rt.correct_memory(first, "Too late.", person=True)
+        else:
+            target = {"query": QUERY} if via == "query" else {"target_id": first}
+            assert "changed" in rt.correct("Too late.", **target)
+        if action == "mark_standing":
+            assert rt._store.standing_mark(first)
+            assert _live(db, ORIGINAL) == (MEANING, "agent")
+        else:
+            assert rt._store.archive_reason(first) == f"simple_correction_{action}"
+            if action == "update":
+                assert _live(db, "five weeks") == (MEANING, "agent")
+        with sqlite3.connect(db) as conn:
+            assert not conn.execute("SELECT 1 FROM engrams WHERE content = 'Too late.'").fetchone()
+            assert not conn.execute("SELECT 1 FROM hypomnema_entries WHERE content = 'Too late.'").fetchone()
+    finally:
+        rt.close()
+        other.close()
+
+
+@pytest.mark.parametrize("change", ["wakes", "goes quiet", "fades"])
+def test_a_memory_that_only_wakes_or_fades_meanwhile_is_still_corrected(db, monkeypatch, change):
+    """Upkeep or another session's recall can move a memory while a correction
+    is prepared. It's the same memory with the same words, so the correction
+    is saved, and one version stays in use."""
+    rt = _runtime(db)
+    other = _runtime(db)
+    try:
+        first = rt.capture(ORIGINAL, impact=MEANING).split("Memory ID: ")[1].split()[0]
+        if change == "wakes":
+            memory = rt._store.get_engram(first)
+            memory.state = "dormant"
+            rt._store.save_engram(memory)
+        prepare = rt._encoder.prepare
+
+        def moved_meanwhile(**kwargs):
+            replacement = prepare(**kwargs)
+            other._ensure_init()
+            memory = other._store.get_engram(first)
+            if change == "wakes":
+                assert ORIGINAL in other.recall(first)
+                assert other._store.get_engram(first).state == "active"
+            elif change == "goes quiet":
+                memory.state = "dormant"
+                other._store.save_fading([memory])
+                assert other._store.get_engram(first).state == "dormant"
+            else:
+                other._store.archive_engram(memory, reason="decay_below_threshold")
+            return replacement
+
+        monkeypatch.setattr(rt._encoder, "prepare", moved_meanwhile)
+        rt.correct(CORRECTED, target_id=first)
+
+        assert _live(db, "Lisbon") == (MEANING, "agent")
+        assert _live(db, "five weeks") == (MEANING, "agent")
+        assert rt._store.archive_reason(first) == "simple_correction_update"
+    finally:
+        rt.close()
+        other.close()
+
+
+def test_correcting_a_replaced_memory_that_came_back_replaces_that_one(db):
+    """Older code could bring back a memory a correction had replaced. Naming
+    it corrects the words that were named, not the newer version's."""
+    rt = _runtime(db)
+    try:
+        old = rt.capture(ORIGINAL).split("Memory ID: ")[1].split()[0]
+        rt.correct("The Porto fellowship is for painters.", target_id=old)
+        memory = rt._store.get_engram(old)
+        newer = memory.lineage.superseded_by
+        assert newer
+        memory.state = "active"
+        rt._store.save_engram(memory)
+
+        rt.correct(CORRECTED, target_id=old)
+
+        assert rt._store.get_engram(old).state == "archived"
+        assert rt._store.get_engram(newer).state == "active"
+        _live(db, "Lisbon")
+        _live(db, "five weeks")
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("another", [True, False], ids=["another-note", "no-other-note"])
+@pytest.mark.parametrize("reason", ["user_requested", "simple_correction_update"])
+def test_words_that_name_a_withdrawn_memory_reach_the_one_still_held(db, reason, another):
+    """The advanced forget, and a correction made by 0.3, put a memory away and
+    left its note active. A correction by words that name that note first lands
+    on the next one they name, or is captured: the agent's words are kept."""
+    rt = _runtime(db)
+    try:
+        gone = rt.capture(ORIGINAL).split("Memory ID: ")[1].split()[0]
+        if another:
+            held = rt.capture("The Lisbon residency starts in May.").split("Memory ID: ")[1].split()[0]
+        rt._store.archive_engram(rt._store.get_engram(gone), reason=reason)
+
+        said = rt.correct(CORRECTED, query="writing residency in Lisbon")
+
+        assert "Nothing was saved" not in said
+        _live(db, "five weeks")
+        assert rt._store.archive_reason(gone) == reason
+        if another:
+            assert rt._store.archive_reason(held) == "simple_correction_update"
+            _live(db, "Lisbon")
+        else:
+            assert "captured as new continuity" in said
+    finally:
+        rt.close()
+
+
+def test_many_withdrawn_notes_never_hide_the_one_still_held(db):
+    """They're left out before the search counts to its limit, not after."""
+    query = "writing residency in Lisbon this spring"
+    rt = _runtime(db)
+    try:
+        saved = rt.capture(ORIGINAL)
+        held = saved.split("Memory ID: ")[1].split()[0]
+        note = saved.split("Continuity note ID: ")[1].split()[0]
+        for number in range(12):
+            gone = rt.capture(f"The writing residency in Lisbon this spring, {number}.")
+            gone = gone.split("Memory ID: ")[1].split()[0]
+            rt._store.archive_engram(rt._store.get_engram(gone), reason="user_requested")
+        closest = rt._store.search_hypomnema(query, **rt._scope_args(), limit=10, live_only=False)
+        assert note not in {found["id"] for found in closest}, "premise: ten withdrawn notes come first"
+
+        rt.correct(CORRECTED, query=query)
+
+        assert rt._store.archive_reason(held) == "simple_correction_update"
+        _live(db, "Lisbon")
+    finally:
+        rt.close()
+
+
+def test_direct_recall_distinguishes_a_lesson_from_a_persons_correction(db):
+    rt = _runtime(db)
+    try:
+        old = rt.capture("Kit avoids flying.", impact="Exclude flights.", signed_as="Rowan")
+        first = old.split("Memory ID: ", 1)[1].split()[0]
+        assert "What it changed: Exclude flights." in rt.recall(query=first)
+        new = rt.correct_memory(first, "I now prefer the fastest trip, including flights.", person=True)["id"]
+    finally:
+        rt.close()
+    rt = _runtime(db)
+    try:
+        shown = rt.recall(query=new)
+        assert "I now prefer the fastest trip" in shown and "Exclude flights." in shown
+        assert "from before this correction (it may no longer hold): Exclude flights." in shown
+        assert "Kit avoids flying" not in shown and "What it changed:" not in shown
+    finally:
+        rt.close()
+
+
+def test_a_lesson_written_with_the_correction_is_not_called_an_old_one(db):
+    """Most corrections say what they changed themselves (102 of 160 on a real
+    store). That lesson is the correction's own, and recalled as such."""
+    rt = _runtime(db)
+    try:
+        first = rt.capture("Kit avoids flying.", impact="Exclude flights.", signed_as="Rowan")
+        first = first.split("Memory ID: ", 1)[1].split()[0]
+        rt.correct("Kit now prefers the fastest trip.", target_id=first, impact="Offer flights first.",
+                   signed_as="Rowan")
+        new = rt._store._get_conn().execute(
+            "SELECT id FROM engrams WHERE state != 'archived' AND content LIKE 'Kit now%'").fetchone()[0]
+        assert "What it changed: Offer flights first." in rt.recall(query=new)
+        assert "may no longer hold" not in rt.recall(query=new)
+    finally:
+        rt.close()
+
+
+@pytest.mark.parametrize("impact, line", [
+    (None, "I now prefer the fastest trip, including flights."),
+    ("Offer flights first.", "Offer flights first."),
+])
+def test_a_message_brings_the_correction_not_what_the_old_words_meant(db, impact, line):
+    """A cue shows one line of a memory. For one corrected without a new
+    impact that line was the old lesson, alone: "Exclude flights.", to
+    someone who had just said flights were fine."""
+    from mnemos.simple_runtime import cue_memories
+
+    rt = _runtime(db)
+    try:
+        first = rt.capture("Kit avoids flying on every trip.", impact="Exclude flights.", signed_as="Rowan")
+        first = first.split("Memory ID: ", 1)[1].split()[0]
+        said = {} if impact is None else {"impact": impact}
+        rt.correct("I now prefer the fastest trip, including flights.", target_id=first, signed_as="Rowan", **said)
+        found = cue_memories(rt._store, None, "Which flights make the fastest trip to Lisbon?",
+                             agent_id="t", person_id="p", project_scope="g")
+    finally:
+        rt.close()
+    assert [item["text"] for item in found if line in item["text"]], found
+    assert not any("Exclude flights" in item["text"] for item in found)
+
+
+def _corrected(db, first, meant, now, **said):
+    """A memory captured with what it meant, corrected; then a new session."""
+    rt = _runtime(db)
+    try:
+        made = rt.capture(first, impact=meant, signed_as="Rowan").split("Memory ID: ", 1)[1].split()[0]
+        rt.correct(now, target_id=made, signed_as="Rowan", **said)
+    finally:
+        rt.close()
+    return _runtime(db)
+
+
+FLIGHTS = ("Kit avoids flying on every trip.", "Exclude flights.", "I now prefer the fastest trip, including flights.")
+
+
+@pytest.mark.parametrize("first, meant, now", [FLIGHTS, (ORIGINAL, MEANING, CORRECTED)])
+def test_waking_shows_the_correction_then_what_it_meant_before(db, first, meant, now):
+    """"Exclude flights. (just now)" woke every session after the person had
+    said flights were fine (#44). The corrected words come first. What it meant
+    stays, marked: most corrections fix a detail, and the lesson still holds."""
+    rt = _corrected(db, first, meant, now)
+    try:
+        text = rt.context()
+    finally:
+        rt.close()
+    assert f"- {now} From before this correction (it may no longer hold): {meant} (just now)" in text, text
+    assert f"- {meant}" not in text, text
+
+
+def test_waking_shows_a_lesson_written_with_the_correction_alone(db):
+    rt = _corrected(db, *FLIGHTS, impact="Offer flights first.")
+    try:
+        text = rt.context()
+    finally:
+        rt.close()
+    assert "- Offer flights first. (just now)" in text, text
+    assert "Exclude flights" not in text and "From before this correction" not in text, text
+
+
+@pytest.mark.parametrize("said, line", [({}, FLIGHTS[2]), ({"impact": "Offer flights first."}, "Offer flights first.")])
+def test_one_line_for_a_memory_is_never_the_old_lesson(db, said, line):
+    """The graph section of a briefing has one line for each memory (#44)."""
+    from mnemos.interface.context_packet import _append_graph, _serialize_retrieval_result
+    from mnemos.retrieval.reactive import RetrievalResult
+
+    rt = _corrected(db, *FLIGHTS, **said)
+    try:
+        rt.context()
+        entries = [_serialize_retrieval_result(RetrievalResult(engram=engram, score=0.8), rt._store)
+                   for engram in rt._store.get_active_engrams(agent_id="t", limit=5)]
+    finally:
+        rt.close()
+    text, _ = _append_graph({"include_engrams": True, "shown": {}, "mnemos_engrams": entries}, "Intro", 2000)
+    assert f"- {line} [" in text, text
+    assert "Exclude flights" not in text, text
 
 
 def _live(db, words):
